@@ -307,8 +307,8 @@ pub fn drag_window(window: &slint::Window) {
                 SendMessageW(
                     hwnd,
                     WM_NCLBUTTONDOWN,
-                    windows::Win32::Foundation::WPARAM(HTCAPTION),
-                    windows::Win32::Foundation::LPARAM(0),
+                    Some(windows::Win32::Foundation::WPARAM(HTCAPTION)),
+                    Some(windows::Win32::Foundation::LPARAM(0)),
                 );
             }
         }
