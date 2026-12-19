@@ -1,5 +1,5 @@
 use crate::layout::{
-    hit_test_row, parse_hex_color, HEADER_HEIGHT, LOGICAL_WIDTH, PADDING, ROW_HEIGHT,
+    hit_test_row_with_font, parse_hex_color, row_height, HEADER_HEIGHT, LOGICAL_WIDTH, PADDING,
 };
 use winmozhi_core::LocalPreferences;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -70,6 +70,10 @@ impl PopupRenderer {
             renderer.rebuild_text_formats()?;
             Ok(renderer)
         }
+    }
+
+    pub fn font_size(&self) -> u32 {
+        self.prefs.popup_font_size
     }
 
     pub fn update_preferences(&mut self, prefs: LocalPreferences) {
@@ -267,16 +271,15 @@ impl PopupRenderer {
             return;
         };
 
-        let bg = parse_hex_color(&self.prefs.popup_background_color, (0.0, 0.0, 0.0));
         let clear_color = if self.supports_acrylic {
-            let a = self.prefs.popup_opacity.clamp(0.1, 1.0) as f32;
             D2D1_COLOR_F {
-                r: bg.r * a,
-                g: bg.g * a,
-                b: bg.b * a,
-                a,
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
             }
         } else {
+            let bg = parse_hex_color(&self.prefs.popup_background_color, (0.11, 0.11, 0.11));
             D2D1_COLOR_F {
                 r: bg.r,
                 g: bg.g,
@@ -293,18 +296,20 @@ impl PopupRenderer {
             rt.BeginDraw();
             rt.Clear(Some(&clear_color));
 
-            // 1. Subtle outer border
-            let border_rect = D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: 0.5,
-                    top: 0.5,
-                    right: (width - 0.5).max(1.0),
-                    bottom: (height - 0.5).max(1.0),
-                },
-                radiusX: 8.0,
-                radiusY: 8.0,
-            };
-            rt.DrawRoundedRectangle(&border_rect, border_brush, 1.0, None);
+            // 1. Subtle outer border (only needed when DWM Acrylic frame is unavailable)
+            if !self.supports_acrylic {
+                let border_rect = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: 0.5,
+                        top: 0.5,
+                        right: (width - 0.5).max(1.0),
+                        bottom: (height - 0.5).max(1.0),
+                    },
+                    radiusX: 8.0,
+                    radiusY: 8.0,
+                };
+                rt.DrawRoundedRectangle(&border_rect, border_brush, 1.0, None);
+            }
 
             // 2. Manglish header text
             if !manglish.is_empty() {
@@ -327,6 +332,7 @@ impl PopupRenderer {
             }
 
             // 3. Suggestion rows (matching PopupView.xaml ListViewItem)
+            let row_h = row_height(self.prefs.popup_font_size);
             let mut y = PADDING + HEADER_HEIGHT + 4.0;
             for (idx, word) in suggestions.iter().take(7).enumerate() {
                 let pill = D2D1_ROUNDED_RECT {
@@ -334,7 +340,7 @@ impl PopupRenderer {
                         left: PADDING + 4.0,
                         top: y + 2.0,
                         right: width - PADDING - 4.0,
-                        bottom: y + ROW_HEIGHT - 2.0,
+                        bottom: y + row_h - 2.0,
                     },
                     radiusX: 4.0,
                     radiusY: 4.0,
@@ -348,7 +354,7 @@ impl PopupRenderer {
                             left: PADDING + 4.0,
                             top: y + 9.0,
                             right: PADDING + 7.0,
-                            bottom: y + ROW_HEIGHT - 9.0,
+                            bottom: y + row_h - 9.0,
                         },
                         radiusX: 1.5,
                         radiusY: 1.5,
@@ -364,7 +370,7 @@ impl PopupRenderer {
                     left: PADDING + 12.0,
                     top: y,
                     right: width - PADDING - 12.0,
-                    bottom: y + ROW_HEIGHT,
+                    bottom: y + row_h,
                 };
                 rt.DrawText(
                     &self.utf16_scratch,
@@ -375,7 +381,7 @@ impl PopupRenderer {
                     DWRITE_MEASURING_MODE_NATURAL,
                 );
 
-                y += ROW_HEIGHT;
+                y += row_h;
             }
 
             if rt.EndDraw(None, None).is_err() {
@@ -386,6 +392,6 @@ impl PopupRenderer {
 
     pub fn row_at_physical_y(&self, phys_y: i32, item_count: usize) -> Option<usize> {
         let dip_y = phys_y as f32 * (96.0 / self.dpi.max(96.0));
-        hit_test_row(dip_y, item_count)
+        hit_test_row_with_font(dip_y, item_count, self.prefs.popup_font_size)
     }
 }

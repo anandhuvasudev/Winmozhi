@@ -2,7 +2,7 @@ pub mod layout;
 pub mod renderer;
 
 use crossbeam_channel::{unbounded, Receiver, Sender};
-use layout::{compute_clamped_popup_rect, logical_popup_height, MonitorBounds};
+use layout::{compute_clamped_popup_rect, logical_popup_height_for_font, MonitorBounds};
 use renderer::PopupRenderer;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
@@ -11,14 +11,13 @@ use winmozhi_core::LocalPreferences;
 use winmozhi_hooks::{get_caret_position, get_cursor_position};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
-    DWMWCP_ROUND,
+    DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE,
+    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::UI::Controls::MARGINS;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -28,15 +27,31 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-    CW_USEDEFAULT, GWLP_USERDATA, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_PAINT, WM_QUIT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DESTROY, WM_ERASEBKGND,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::w;
+use windows::core::{s, w};
 
 const WM_APP_SYNC: u32 = WM_APP + 1;
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const MA_NOACTIVATE: isize = 3;
+
+#[repr(C)]
+struct AccentPolicy {
+    accent_state: u32,
+    accent_flags: u32,
+    gradient_color: u32,
+    animation_id: u32,
+}
+
+#[repr(C)]
+struct WindowCompositionAttribData {
+    attribute: u32,
+    data: *mut std::ffi::c_void,
+    size_of_data: usize,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PopupCommand {
@@ -152,6 +167,47 @@ fn apply_backdrop_theme(hwnd: HWND, bg_hex: &str) {
     }
 }
 
+/// Applies DWM Acrylic blur via SetWindowCompositionAttribute so translucency stays
+/// active even though the popup uses WS_EX_NOACTIVATE.
+fn apply_acrylic_backdrop(hwnd: HWND, prefs: &LocalPreferences) -> bool {
+    const WCA_ACCENT_POLICY: u32 = 19;
+    const ACCENT_ENABLE_ACRYLICBLURBEHIND: u32 = 4;
+
+    let c = layout::parse_hex_color(&prefs.popup_background_color, (0.11, 0.11, 0.11));
+    let r = (c.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (c.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (c.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    // Alpha must be 1..=245; 0 disables acrylic and 255 turns solid opaque
+    let a = (prefs.popup_opacity.clamp(0.1, 0.96) * 255.0)
+        .round()
+        .clamp(1.0, 245.0) as u32;
+    let gradient_color = (a << 24) | (b << 16) | (g << 8) | r;
+
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else {
+            return false;
+        };
+        let Some(proc_fn) = GetProcAddress(user32, s!("SetWindowCompositionAttribute")) else {
+            return false;
+        };
+        let set_wca: unsafe extern "system" fn(HWND, *mut WindowCompositionAttribData) -> i32 =
+            std::mem::transmute(proc_fn);
+
+        let mut policy = AccentPolicy {
+            accent_state: ACCENT_ENABLE_ACRYLICBLURBEHIND,
+            accent_flags: 2, // Use GradientColor as Acrylic tint
+            gradient_color,
+            animation_id: 0,
+        };
+        let mut data = WindowCompositionAttribData {
+            attribute: WCA_ACCENT_POLICY,
+            data: (&mut policy as *mut AccentPolicy).cast(),
+            size_of_data: std::mem::size_of::<AccentPolicy>(),
+        };
+        set_wca(hwnd, &mut data) != 0
+    }
+}
+
 fn run_popup_window_loop(
     initial_prefs: LocalPreferences,
     cmd_rx: Receiver<PopupCommand>,
@@ -172,7 +228,6 @@ fn run_popup_window_loop(
         };
         RegisterClassExW(&wc);
 
-        // Try Windows 11 Acrylic first; if unavailable, fall back to layered opacity
         let hwnd = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             class_name,
@@ -197,35 +252,23 @@ fn run_popup_window_loop(
             std::mem::size_of::<i32>() as u32,
         );
 
-        let backdrop = DWMSBT_TRANSIENTWINDOW.0;
-        let supports_acrylic = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_SYSTEMBACKDROP_TYPE,
-            &backdrop as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        )
-        .is_ok();
+        let margins = MARGINS {
+            cxLeftWidth: -1,
+            cxRightWidth: -1,
+            cyTopHeight: -1,
+            cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
 
-        if supports_acrylic {
-            let margins = MARGINS {
-                cxLeftWidth: -1,
-                cxRightWidth: -1,
-                cyTopHeight: -1,
-                cyBottomHeight: -1,
-            };
-            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-        } else {
-            let ex = GetWindowLongPtrW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE);
-            SetWindowLongPtrW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
-                ex | WS_EX_LAYERED.0 as isize,
-            );
+        apply_backdrop_theme(hwnd, &initial_prefs.popup_background_color);
+        let supports_acrylic = apply_acrylic_backdrop(hwnd, &initial_prefs);
+
+        if !supports_acrylic {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
             let alpha = (initial_prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
         }
-
-        apply_backdrop_theme(hwnd, &initial_prefs.popup_background_color);
 
         let renderer = PopupRenderer::new(supports_acrylic, initial_prefs)
             .expect("Failed to initialize Direct2D/DirectWrite");
@@ -291,6 +334,8 @@ unsafe extern "system" fn popup_wnd_proc(
             process_pending_commands(state);
             LRESULT(0)
         }
+        WM_ERASEBKGND => LRESULT(1),
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
         WM_PAINT => {
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             unsafe {
@@ -363,18 +408,34 @@ fn process_pending_commands(state: &mut WindowState) {
     while let Ok(cmd) = state.cmd_rx.try_recv() {
         match cmd {
             PopupCommand::UpdatePreferences(prefs) => {
-                if !state.supports_acrylic {
+                if state.supports_acrylic {
+                    apply_acrylic_backdrop(state.hwnd, &prefs);
+                } else {
                     let alpha = (prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
                     unsafe {
                         let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     }
                 }
                 apply_backdrop_theme(state.hwnd, &prefs.popup_background_color);
+                let font_sz = prefs.popup_font_size;
                 state.renderer.update_preferences(prefs);
                 if state.is_visible {
+                    let logical_h = logical_popup_height_for_font(state.suggestions.len(), font_sz);
+                    let scaled_w = (layout::LOGICAL_WIDTH as f64 * state.scale_factor).round() as i32;
+                    let scaled_h = (logical_h as f64 * state.scale_factor).round() as i32;
                     unsafe {
+                        let _ = SetWindowPos(
+                            state.hwnd,
+                            None,
+                            0,
+                            0,
+                            scaled_w,
+                            scaled_h,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                        );
                         let _ = InvalidateRect(Some(state.hwnd), None, false);
                     }
+                    state.renderer.resize(scaled_w as u32, scaled_h as u32);
                 }
             }
             PopupCommand::Hide => {
@@ -409,7 +470,10 @@ fn process_pending_commands(state: &mut WindowState) {
                 state.suggestions = suggestions;
                 state.selected_index = selected_index.min(state.suggestions.len() - 1);
 
-                let logical_h = logical_popup_height(state.suggestions.len());
+                let logical_h = logical_popup_height_for_font(
+                    state.suggestions.len(),
+                    state.renderer.font_size(),
+                );
 
                 if !state.is_anchored {
                     let (pt, is_mouse) = match get_caret_position() {

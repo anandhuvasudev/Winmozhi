@@ -1,7 +1,7 @@
 use windows::Win32::Graphics::Direct2D::Common::D2D1_COLOR_F;
 
-pub const LOGICAL_WIDTH: f32 = 180.0;
-pub const LOGICAL_MAX_HEIGHT: f32 = 260.0;
+pub const LOGICAL_WIDTH: f32 = 200.0;
+pub const LOGICAL_MAX_HEIGHT: f32 = 420.0;
 pub const PADDING: f32 = 4.0;
 pub const HEADER_HEIGHT: f32 = 26.0;
 pub const ROW_HEIGHT: f32 = 36.0;
@@ -22,9 +22,17 @@ pub struct PopupRect {
     pub height: i32,
 }
 
+pub fn row_height(font_size: u32) -> f32 {
+    (font_size as f32 + 18.0).max(ROW_HEIGHT)
+}
+
 pub fn logical_popup_height(item_count: usize) -> f32 {
+    logical_popup_height_for_font(item_count, 16)
+}
+
+pub fn logical_popup_height_for_font(item_count: usize, font_size: u32) -> f32 {
     let visible_items = item_count.clamp(1, 7) as f32;
-    let h = PADDING * 2.0 + HEADER_HEIGHT + 4.0 + visible_items * ROW_HEIGHT;
+    let h = PADDING * 2.0 + HEADER_HEIGHT + 4.0 + visible_items * row_height(font_size);
     h.min(LOGICAL_MAX_HEIGHT)
 }
 
@@ -74,7 +82,7 @@ pub fn compute_clamped_popup_rect(
         final_x += (15.0 * scale_factor).round() as i32;
         final_y += (20.0 * scale_factor).round() as i32;
     } else {
-        final_y += (25.0 * scale_factor).round() as i32;
+        final_y += (6.0 * scale_factor).round() as i32;
     }
 
     if final_x + scaled_w > work.right {
@@ -85,7 +93,7 @@ pub fn compute_clamped_popup_rect(
     }
 
     if final_y + scaled_h > work.bottom {
-        let flip_offset = if is_mouse_fallback { 10.0 } else { 5.0 };
+        let flip_offset = if is_mouse_fallback { 10.0 } else { 28.0 };
         final_y = anchor_y - scaled_h - (flip_offset * scale_factor).round() as i32;
     }
     if final_y < work.top {
@@ -100,13 +108,17 @@ pub fn compute_clamped_popup_rect(
     }
 }
 
-/// Hit-tests a DIP y-coordinate against visible suggestion rows.
 pub fn hit_test_row(dip_y: f32, item_count: usize) -> Option<usize> {
+    hit_test_row_with_font(dip_y, item_count, 16)
+}
+
+/// Hit-tests a DIP y-coordinate against visible suggestion rows.
+pub fn hit_test_row_with_font(dip_y: f32, item_count: usize, font_size: u32) -> Option<usize> {
     let list_top = PADDING + HEADER_HEIGHT + 4.0;
     if dip_y < list_top {
         return None;
     }
-    let idx = ((dip_y - list_top) / ROW_HEIGHT).floor() as usize;
+    let idx = ((dip_y - list_top) / row_height(font_size)).floor() as usize;
     if idx < item_count {
         Some(idx)
     } else {

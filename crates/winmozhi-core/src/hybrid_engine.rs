@@ -66,8 +66,8 @@ impl HybridTransliterationEngine {
     ) -> Vec<String> {
         let mut result: Vec<String> = Vec::with_capacity(7);
 
-        if instant.len() > 1 {
-            result.push(instant[0].clone());
+        if let Some(first) = instant.first() {
+            push_unique(&mut result, first.clone());
         }
 
         for word in online {
@@ -77,7 +77,7 @@ impl HybridTransliterationEngine {
             push_unique(&mut result, word.clone());
         }
 
-        if !original_manglish.is_empty() {
+        if !original_manglish.is_empty() && result.len() < 7 {
             push_unique(&mut result, original_manglish.to_string());
         }
 
@@ -85,8 +85,18 @@ impl HybridTransliterationEngine {
     }
 }
 
+fn normalize_malayalam_for_dedup(s: &str) -> String {
+    s.replace("\u{0D46}\u{0D3E}", "\u{0D4A}") // െ + ാ -> ൊ
+        .replace("\u{0D47}\u{0D3E}", "\u{0D4B}") // േ + ാ -> ോ
+        .replace("\u{0D46}\u{0D57}", "\u{0D4C}") // െ + ൗ -> ൌ
+}
+
 fn push_unique(list: &mut Vec<String>, candidate: String) {
-    if !list.iter().any(|w| w.eq_ignore_ascii_case(&candidate)) {
+    let norm = normalize_malayalam_for_dedup(&candidate);
+    if !list
+        .iter()
+        .any(|w| normalize_malayalam_for_dedup(w).eq_ignore_ascii_case(&norm))
+    {
         list.push(candidate);
     }
 }
