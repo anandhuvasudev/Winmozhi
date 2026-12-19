@@ -1,0 +1,724 @@
+import { Button, Palette, ScrollView, Slider } from "std-widgets.slint";
+
+component CardGroup inherits Rectangle {
+    in property <bool> dark-mode: true;
+    background: root.dark-mode ? #ffffff0d : #ffffffb3;
+    border-color: root.dark-mode ? #ffffff16 : #00000012;
+    border-width: 1px;
+    border-radius: 8px;
+    clip: true;
+}
+
+component CardDivider inherits Rectangle {
+    in property <bool> dark-mode: true;
+    height: 1px;
+    background: root.dark-mode ? #ffffff12 : #0000000e;
+}
+
+component FluentIcon inherits Text {
+    in property <string> glyph;
+    text: root.glyph;
+    font-family: "Segoe Fluent Icons";
+    font-size: 18px;
+    color: Palette.foreground;
+    opacity: 0.72;
+    vertical-alignment: center;
+    width: 22px;
+}
+
+component WinToggle inherits HorizontalLayout {
+    in-out property <bool> checked: false;
+    in property <bool> dark-mode: true;
+    callback toggled(bool);
+
+    spacing: 10px;
+    alignment: center;
+
+    Text {
+        text: root.checked ? "On" : "Off";
+        font-size: 13px;
+        opacity: 0.85;
+        vertical-alignment: center;
+        width: 24px;
+    }
+
+    TouchArea {
+        width: 40px;
+        height: 20px;
+        mouse-cursor: pointer;
+        clicked => {
+            root.checked = !root.checked;
+            root.toggled(root.checked);
+        }
+
+        Rectangle {
+            width: 40px;
+            height: 20px;
+            border-radius: 10px;
+            background: root.checked ? Palette.accent-background : transparent;
+            border-width: root.checked ? 0px : 1px;
+            border-color: root.dark-mode ? #ffffff8c : #00000073;
+            animate background { duration: 120ms; }
+
+            Rectangle {
+                width: root.checked ? 14px : 12px;
+                height: root.checked ? 14px : 12px;
+                border-radius: 7px;
+                x: root.checked ? 23px : 4px;
+                y: (parent.height - self.height) / 2;
+                background: root.checked
+                    ? Palette.accent-foreground
+                    : (root.dark-mode ? #ffffffb8 : #00000099);
+                animate x { duration: 120ms; easing: ease-out; }
+            }
+        }
+    }
+}
+
+component GuideStep inherits HorizontalLayout {
+    in property <string> num;
+    in property <string> desc;
+    spacing: 16px;
+
+    Rectangle {
+        width: 24px;
+        height: 24px;
+        border-radius: 12px;
+        background: Palette.accent-background;
+        Text {
+            text: root.num;
+            color: Palette.accent-foreground;
+            font-weight: 700;
+            font-size: 12px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+    Text {
+        text: root.desc;
+        wrap: word-wrap;
+        vertical-alignment: center;
+        horizontal-stretch: 1;
+        font-size: 14px;
+        opacity: 0.78;
+    }
+}
+
+export component SettingsWindow inherits Window {
+    title: "Winmozhi Settings";
+    no-frame: true;
+    width: 480px;
+    height: 760px;
+    background: transparent;
+
+    in-out property <bool> mica-supported: true;
+    in-out property <bool> dark-mode: true;
+
+    in-out property <bool> is-enabled: true;
+    in-out property <bool> run-at-startup: false;
+    in-out property <bool> is-online-enabled: true;
+    in-out property <bool> is-fml-enabled: false;
+    in-out property <bool> is-ml-enabled: false;
+
+    in-out property <int> bg-r: 0;
+    in-out property <int> bg-g: 0;
+    in-out property <int> bg-b: 0;
+    in-out property <int> txt-r: 255;
+    in-out property <int> txt-g: 255;
+    in-out property <int> txt-b: 255;
+
+    in-out property <int> popup-font-size: 16;
+    in-out property <int> popup-opacity-pct: 90;
+    in-out property <string> history-status: "";
+    in-out property <bool> show-guide: false;
+
+    in-out property <int> active-picker: 0;
+    in-out property <float> picker-h: 0.0;
+    in-out property <float> picker-s: 0.0;
+    in-out property <float> picker-v: 0.0;
+    in-out property <color> picker-hue-color: #ff0000;
+
+    callback drag-window-requested();
+    callback minimize-requested();
+    callback close-requested-by-button();
+
+    callback toggle-enabled(bool);
+    callback toggle-startup(bool);
+    callback toggle-online(bool);
+    callback toggle-fml(bool);
+    callback toggle-ml(bool);
+    callback open-color-picker(int);
+    callback picker-hsv-changed(int, float, float, float);
+    callback font-size-changed(int);
+    callback opacity-changed(int);
+    callback clear-history-clicked();
+    callback open-website-clicked();
+
+    // Backdrop layer: transparent on Win11 Mica, solid WinUI surface fallback on Win10
+    Rectangle {
+        background: root.mica-supported
+            ? (root.dark-mode ? #1c1c1c18 : #ffffff18)
+            : (root.dark-mode ? #202020 : #f3f3f3);
+
+        VerticalLayout {
+            // Seamless 32px Win11 Title Bar (Matches ExtendsContentIntoTitleBar = true)
+            Rectangle {
+                height: 32px;
+                HorizontalLayout {
+                    TouchArea {
+                        horizontal-stretch: 1;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.drag-window-requested();
+                            }
+                        }
+                        HorizontalLayout {
+                            padding-left: 14px;
+                            spacing: 8px;
+                            Image {
+                                source: @image-url("../../../assets/AppLogo.png");
+                                width: 16px;
+                                height: 16px;
+                                y: (parent.height - self.height) / 2;
+                            }
+                            Text {
+                                text: "Winmozhi Settings";
+                                font-size: 12px;
+                                opacity: 0.85;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Minimize button
+                    TouchArea {
+                        width: 46px;
+                        height: 32px;
+                        clicked => { root.minimize-requested(); }
+                        Rectangle {
+                            background: parent.has-hover ? (root.dark-mode ? #ffffff14 : #0000000f) : transparent;
+                            Text {
+                                text: "\u{E921}";
+                                font-family: "Segoe Fluent Icons";
+                                font-size: 10px;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+
+                    // Close button (hides to tray)
+                    close_btn := TouchArea {
+                        width: 46px;
+                        height: 32px;
+                        clicked => { root.close-requested-by-button(); }
+                        Rectangle {
+                            background: close_btn.has-hover ? #c42b1c : transparent;
+                            Text {
+                                text: "\u{E8BB}";
+                                font-family: "Segoe Fluent Icons";
+                                font-size: 10px;
+                                color: close_btn.has-hover ? #ffffff : Palette.foreground;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                    }
+                }
+            }
+
+            ScrollView {
+                vertical-stretch: 1;
+
+                HorizontalLayout {
+                    alignment: center;
+
+                    VerticalLayout {
+                        width: 420px;
+                        padding-top: 8px;
+                        padding-bottom: 36px;
+                        spacing: 24px;
+
+                        // Header
+                        VerticalLayout {
+                            alignment: center;
+                            spacing: 4px;
+
+                            Rectangle {
+                                height: 84px;
+                                Image {
+                                    source: @image-url("../../../assets/AppLogo.png");
+                                    width: 112px;
+                                    height: 112px;
+                                    y: -14px;
+                                    x: (parent.width - self.width) / 2;
+                                    image-fit: contain;
+                                }
+                            }
+
+                            Text {
+                                text: "Winmozhi";
+                                font-family: "Segoe Script";
+                                font-size: 46px;
+                                font-weight: 700;
+                                horizontal-alignment: center;
+                            }
+
+                            Text {
+                                text: "Manglish Keyboard Configuration";
+                                font-size: 14px;
+                                opacity: 0.72;
+                                horizontal-alignment: center;
+                            }
+                        }
+
+                        // Application
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Application"; font-weight: 600; font-size: 14px; opacity: 0.75; }
+
+                            CardGroup {
+                                dark-mode: root.dark-mode;
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E765}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "Enable Globally"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Turns transliteration on or off."; font-size: 12px; opacity: 0.7; }
+                                        }
+                                        WinToggle {
+                                            dark-mode: root.dark-mode;
+                                            checked <=> root.is-enabled;
+                                            toggled(v) => { root.toggle-enabled(v); }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E7BA}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "Start with Windows"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Launch seamlessly in background on boot."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        WinToggle {
+                                            dark-mode: root.dark-mode;
+                                            checked <=> root.run-at-startup;
+                                            toggled(v) => { root.toggle-startup(v); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Engine & Output
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Engine & Output"; font-weight: 600; font-size: 14px; opacity: 0.75; }
+
+                            CardGroup {
+                                dark-mode: root.dark-mode;
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E753}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "Enable Online Engine"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Fetch accurate results from Google APIs."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        WinToggle {
+                                            dark-mode: root.dark-mode;
+                                            checked <=> root.is-online-enabled;
+                                            toggled(v) => { root.toggle-online(v); }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E8D3}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "FML Font Compatibility"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Output mapped for FML legacy software."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        WinToggle {
+                                            dark-mode: root.dark-mode;
+                                            checked <=> root.is-fml-enabled;
+                                            toggled(v) => { root.toggle-fml(v); }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E8D3}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "ML Font Compatibility"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Output mapped for ML legacy software."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        WinToggle {
+                                            dark-mode: root.dark-mode;
+                                            checked <=> root.is-ml-enabled;
+                                            toggled(v) => { root.toggle-ml(v); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Personalize Popup
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Personalize Popup"; font-weight: 600; font-size: 14px; opacity: 0.75; }
+
+                            CardGroup {
+                                dark-mode: root.dark-mode;
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 12px; padding-bottom: 12px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E790}"; }
+                                        Text { text: "Background Color"; font-weight: 600; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                width: 24px; height: 24px; border-radius: 12px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: rgb(root.bg-r, root.bg-g, root.bg-b);
+                                                border-color: Palette.border; border-width: 1px;
+                                            }
+                                            Button { text: "Edit ▾"; clicked => { root.open-color-picker(1); } }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 12px; padding-bottom: 12px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E8D3}"; }
+                                        Text { text: "Text Color"; font-weight: 600; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        HorizontalLayout {
+                                            spacing: 8px;
+                                            Rectangle {
+                                                width: 24px; height: 24px; border-radius: 12px;
+                                                y: (parent.height - self.height) / 2;
+                                                background: rgb(root.txt-r, root.txt-g, root.txt-b);
+                                                border-color: Palette.border; border-width: 1px;
+                                            }
+                                            Button { text: "Edit ▾"; clicked => { root.open-color-picker(2); } }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 10px; padding-bottom: 10px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E8E9}"; }
+                                        Text { text: "Text Scale"; font-weight: 600; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            Text { text: root.popup-font-size; width: 20px; vertical-alignment: center; opacity: 0.72; }
+                                            Slider {
+                                                width: 100px; minimum: 10; maximum: 32; step: 1;
+                                                value: root.popup-font-size;
+                                                changed(v) => {
+                                                    root.popup-font-size = Math.round(v);
+                                                    root.font-size-changed(root.popup-font-size);
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 10px; padding-bottom: 10px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E7B3}"; }
+                                        Text { text: "Panel Opacity"; font-weight: 600; font-size: 14px; vertical-alignment: center; horizontal-stretch: 1; }
+                                        HorizontalLayout {
+                                            spacing: 12px;
+                                            Text { text: root.popup-opacity-pct + "%"; width: 40px; horizontal-alignment: right; vertical-alignment: center; opacity: 0.72; }
+                                            Slider {
+                                                width: 100px; minimum: 10; maximum: 100; step: 5;
+                                                value: root.popup-opacity-pct;
+                                                changed(v) => {
+                                                    root.popup-opacity-pct = Math.round(v);
+                                                    root.opacity-changed(root.popup-opacity-pct);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Database
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Database"; font-weight: 600; font-size: 14px; opacity: 0.75; }
+
+                            CardGroup {
+                                dark-mode: root.dark-mode;
+                                HorizontalLayout {
+                                    padding-left: 16px; padding-right: 16px;
+                                    padding-top: 14px; padding-bottom: 14px;
+                                    spacing: 16px;
+                                    FluentIcon { glyph: "\u{E7AC}"; }
+                                    VerticalLayout {
+                                        horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                        Text { text: "Clear Learned Words"; font-weight: 600; font-size: 14px; }
+                                        if root.history-status != "": Text {
+                                            text: root.history-status;
+                                            font-size: 12px; font-weight: 600; color: #16a34a;
+                                        }
+                                    }
+                                    Button { text: "Clear data"; clicked => { root.clear-history-clicked(); } }
+                                }
+                            }
+                        }
+
+                        // Help & About
+                        VerticalLayout {
+                            spacing: 8px;
+                            Text { text: "Help & About"; font-weight: 600; font-size: 14px; opacity: 0.75; }
+
+                            CardGroup {
+                                dark-mode: root.dark-mode;
+                                VerticalLayout {
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E897}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "How to Use Winmozhi"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "View the quick start guide and shortcuts."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        Button { text: "View Guide"; clicked => { root.show-guide = true; } }
+                                    }
+
+                                    CardDivider { dark-mode: root.dark-mode; }
+
+                                    HorizontalLayout {
+                                        padding-left: 16px; padding-right: 16px;
+                                        padding-top: 14px; padding-bottom: 14px;
+                                        spacing: 16px;
+                                        FluentIcon { glyph: "\u{E12B}"; }
+                                        VerticalLayout {
+                                            horizontal-stretch: 1; spacing: 2px; alignment: center;
+                                            Text { text: "Official Website"; font-weight: 600; font-size: 14px; }
+                                            Text { text: "Visit us online for updates and support."; font-size: 12px; opacity: 0.7; wrap: word-wrap; }
+                                        }
+                                        TouchArea {
+                                            mouse-cursor: pointer;
+                                            clicked => { root.open-website-clicked(); }
+                                            Text {
+                                                text: "winmozhi.com";
+                                                color: Palette.accent-background;
+                                                font-size: 14px;
+                                                vertical-alignment: center;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Text {
+                            text: "v1.0.0 • Crafted for Malayalam";
+                            font-size: 12px;
+                            opacity: 0.5;
+                            horizontal-alignment: center;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // ColorPicker Flyout Overlay
+    if root.active-picker != 0: Rectangle {
+        background: #00000055;
+        TouchArea { clicked => { root.active-picker = 0; } }
+
+        Rectangle {
+            width: 320px;
+            height: 360px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: root.dark-mode ? #2c2c2c : #ffffff;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+
+            TouchArea { }
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 14px;
+
+                Text {
+                    text: root.active-picker == 1 ? "Background Color" : "Text Color";
+                    font-weight: 600;
+                    font-size: 16px;
+                }
+
+                Rectangle {
+                    height: 190px;
+                    border-radius: 6px;
+                    clip: true;
+                    background: root.picker-hue-color;
+
+                    Rectangle { background: @linear-gradient(90deg, #ffffff 0%, #ffffff00 100%); }
+                    Rectangle { background: @linear-gradient(180deg, #00000000 0%, #000000 100%); }
+
+                    Rectangle {
+                        width: 14px; height: 14px; border-radius: 7px;
+                        border-width: 2px; border-color: #ffffff;
+                        x: root.picker-s * parent.width - 7px;
+                        y: (1.0 - root.picker-v) * parent.height - 7px;
+                    }
+
+                    TouchArea {
+                        moved => {
+                            if (self.pressed) {
+                                root.picker-s = Math.max(0.0, Math.min(1.0, self.mouse-x / self.width));
+                                root.picker-v = 1.0 - Math.max(0.0, Math.min(1.0, self.mouse-y / self.height));
+                                root.picker-hsv-changed(root.active-picker, root.picker-h, root.picker-s, root.picker-v);
+                            }
+                        }
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.picker-s = Math.max(0.0, Math.min(1.0, self.mouse-x / self.width));
+                                root.picker-v = 1.0 - Math.max(0.0, Math.min(1.0, self.mouse-y / self.height));
+                                root.picker-hsv-changed(root.active-picker, root.picker-h, root.picker-s, root.picker-v);
+                            }
+                        }
+                    }
+                }
+
+                Rectangle {
+                    height: 16px;
+                    border-radius: 8px;
+                    clip: true;
+                    background: @linear-gradient(90deg, #ff0000 0%, #ffff00 17%, #00ff00 33%, #00ffff 50%, #0000ff 67%, #ff00ff 83%, #ff0000 100%);
+
+                    Rectangle {
+                        width: 12px; height: 16px; border-radius: 6px;
+                        border-width: 2px; border-color: #ffffff;
+                        background: root.picker-hue-color;
+                        x: (root.picker-h / 360.0) * (parent.width - 12px);
+                    }
+
+                    TouchArea {
+                        moved => {
+                            if (self.pressed) {
+                                root.picker-h = Math.max(0.0, Math.min(1.0, self.mouse-x / self.width)) * 360.0;
+                                root.picker-hsv-changed(root.active-picker, root.picker-h, root.picker-s, root.picker-v);
+                            }
+                        }
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.picker-h = Math.max(0.0, Math.min(1.0, self.mouse-x / self.width)) * 360.0;
+                                root.picker-hsv-changed(root.active-picker, root.picker-h, root.picker-s, root.picker-v);
+                            }
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Rectangle {
+                        width: 36px; height: 32px; border-radius: 6px;
+                        border-width: 1px; border-color: Palette.border;
+                        background: root.active-picker == 1
+                            ? rgb(root.bg-r, root.bg-g, root.bg-b)
+                            : rgb(root.txt-r, root.txt-g, root.txt-b);
+                    }
+                    Text {
+                        text: root.active-picker == 1
+                            ? "RGB(" + root.bg-r + ", " + root.bg-g + ", " + root.bg-b + ")"
+                            : "RGB(" + root.txt-r + ", " + root.txt-g + ", " + root.txt-b + ")";
+                        vertical-alignment: center;
+                        horizontal-stretch: 1;
+                        font-size: 13px;
+                        opacity: 0.8;
+                    }
+                    Button { text: "Done"; primary: true; clicked => { root.active-picker = 0; } }
+                }
+            }
+        }
+    }
+
+    // "How to use Winmozhi" Dialog
+    if root.show-guide: Rectangle {
+        background: #00000077;
+        TouchArea { }
+
+        Rectangle {
+            width: 400px;
+            height: 410px;
+            x: (parent.width - self.width) / 2;
+            y: (parent.height - self.height) / 2;
+            background: root.dark-mode ? #2b2b2b : #ffffff;
+            border-color: Palette.border;
+            border-width: 1px;
+            border-radius: 8px;
+
+            VerticalLayout {
+                padding: 24px;
+                spacing: 14px;
+
+                Text { text: "How to use Winmozhi"; font-size: 20px; font-weight: 600; }
+                Text { text: "Getting Started"; font-size: 15px; font-weight: 600; }
+
+                GuideStep { num: "1"; desc: "Type anywhere in Manglish (e.g., 'njan')."; }
+                GuideStep { num: "2"; desc: "A popup will instantly appear with Malayalam suggestions."; }
+                GuideStep { num: "3"; desc: "Press Space or Enter to insert the highlighted word."; }
+                GuideStep { num: "4"; desc: "Use the Up and Down arrow keys to choose alternative suggestions."; }
+
+                Rectangle { height: 1px; background: Palette.border; }
+
+                Text { text: "Global Shortcut"; font-size: 15px; font-weight: 600; }
+                Text {
+                    text: "Press Ctrl + Shift + M at any time to temporarily pause or resume the transliteration engine across your entire system.";
+                    wrap: word-wrap;
+                    font-size: 13px;
+                    opacity: 0.75;
+                }
+
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Got it"; clicked => { root.show-guide = false; } }
+                }
+            }
+        }
+    }
+}
