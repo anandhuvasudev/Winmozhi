@@ -1,0 +1,8 @@
+[package]
+name = "winmozhi-hooks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+windows.workspace = true
+crossbeam-channel.workspace = true

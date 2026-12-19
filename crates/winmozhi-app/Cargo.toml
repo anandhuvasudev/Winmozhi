@@ -1,0 +1,10 @@
+[package]
+name = "winmozhi-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+winmozhi-core.workspace = true
+winmozhi-hooks.workspace = true
+winmozhi-popup.workspace = true
+crossbeam-channel.workspace = true

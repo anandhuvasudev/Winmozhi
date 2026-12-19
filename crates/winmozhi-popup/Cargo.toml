@@ -1,0 +1,8 @@
+[package]
+name = "winmozhi-popup"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+windows.workspace = true
+winmozhi-core.workspace = true
