@@ -3,8 +3,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 use winmozhi_core::{
-    FmlConverter, HybridTransliterationEngine, LocalPreferences, SimpleMozhiParser,
-    SqliteHistoryDatabase,
+    FmlConverter, HybridTransliterationEngine, LearnedStore, LocalPreferences, SimpleMozhiParser,
 };
 use winmozhi_hooks::{get_foreground_process_name, HookEvent, KeyboardHookService};
 use winmozhi_popup::{PopupCommand, PopupController, PopupEvent};
@@ -15,6 +14,7 @@ struct SharedState {
     displayed_manglish: String,
     suggestions: Vec<String>,
     selected_index: usize,
+    user_moved_selection: bool,
 }
 
 struct OnlineJob {
@@ -31,13 +31,13 @@ pub struct AppOrchestrator {
     state: Arc<Mutex<SharedState>>,
     debounce_tx: Sender<(u64, String)>,
     online_tx: Sender<OnlineJob>,
-    db_tx: Sender<(String, String)>,
+    db_tx: Sender<(String, String, bool)>,
 }
 
 impl AppOrchestrator {
     pub fn start<F>(
         engine: Arc<HybridTransliterationEngine>,
-        history_db: Arc<SqliteHistoryDatabase>,
+        learned_store: Arc<LearnedStore>,
         hook: Arc<KeyboardHookService>,
         popup: Arc<PopupController>,
         prefs: Arc<RwLock<LocalPreferences>>,
@@ -48,7 +48,7 @@ impl AppOrchestrator {
     {
         let (debounce_tx, debounce_rx) = unbounded::<(u64, String)>();
         let (online_tx, online_rx) = unbounded::<OnlineJob>();
-        let (db_tx, db_rx) = unbounded::<(String, String)>();
+        let (db_tx, db_rx) = unbounded::<(String, String, bool)>();
 
         let orch = Arc::new(Self {
             engine,
@@ -61,6 +61,7 @@ impl AppOrchestrator {
                 displayed_manglish: String::new(),
                 suggestions: Vec::new(),
                 selected_index: 0,
+                user_moved_selection: false,
             })),
             debounce_tx,
             online_tx,
@@ -71,8 +72,8 @@ impl AppOrchestrator {
         thread::Builder::new()
             .name("winmozhi-db-writer".to_string())
             .spawn(move || {
-                while let Ok((en, ml)) = db_rx.recv() {
-                    let _ = history_db.update_word_frequency(&en, &ml);
+                while let Ok((en, ml, manual_pick)) = db_rx.recv() {
+                    let _ = learned_store.record_selection(&en, &ml, manual_pick);
                 }
             })
             .expect("Failed to spawn db writer");
@@ -109,7 +110,7 @@ impl AppOrchestrator {
                             &online,
                             &job.word,
                         );
-                        orch_net.apply_suggestions(&job.word, merged, true);
+                        orch_net.apply_suggestions(job.gen_id, &job.word, merged, true);
                     }
 
                     pending = online_rx.recv().ok();
@@ -141,7 +142,7 @@ impl AppOrchestrator {
                     if orch_deb.is_generation_current(gen_id) && !word.trim().is_empty() {
                         let instant = orch_deb.engine.get_instant_suggestions(&word);
                         if orch_deb.is_generation_current(gen_id) {
-                            orch_deb.apply_suggestions(&word, instant.clone(), false);
+                            orch_deb.apply_suggestions(gen_id, &word, instant.clone(), false);
 
                             let online_enabled = orch_deb
                                 .prefs
@@ -192,13 +193,23 @@ impl AppOrchestrator {
                             let Ok(ev) = msg else { break; };
                             match ev {
                                 PopupEvent::ItemClicked(idx) => {
-                                    if let Ok(mut st) = orch_ev.state.lock() {
-                                        if idx < st.suggestions.len() {
-                                            st.selected_index = idx;
-                                        }
+                                    let valid = orch_ev
+                                        .state
+                                        .lock()
+                                        .map(|mut st| {
+                                            if idx < st.suggestions.len() && !st.sync_manglish.is_empty() {
+                                                st.selected_index = idx;
+                                                st.user_moved_selection = true;
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if valid {
+                                        orch_ev.hook.clear_buffer();
+                                        orch_ev.insert_selection(" ");
                                     }
-                                    orch_ev.hook.clear_buffer();
-                                    orch_ev.insert_selection(" ");
                                 }
                             }
                         }
@@ -218,55 +229,54 @@ impl AppOrchestrator {
     }
 
     fn on_word_typed(&self, word: String) {
-        let gen_id = {
-            let mut st = self.state.lock().unwrap();
-            st.generation += 1;
-            st.sync_manglish = word.clone();
-            if word.trim().is_empty() {
-                st.displayed_manglish.clear();
-                st.suggestions.clear();
-                st.selected_index = 0;
-            }
-            st.generation
-        };
-
+        let mut st = self.state.lock().unwrap();
+        st.generation += 1;
+        st.sync_manglish = word.clone();
+        st.user_moved_selection = false;
         if word.trim().is_empty() {
+            st.displayed_manglish.clear();
+            st.suggestions.clear();
+            st.selected_index = 0;
             self.hook.set_popup_visible(false);
             self.popup.send(PopupCommand::Hide);
         } else {
-            let _ = self.debounce_tx.send((gen_id, word));
+            let _ = self.debounce_tx.send((st.generation, word));
         }
     }
 
-    fn apply_suggestions(&self, word: &str, suggestions: Vec<String>, preserve_selection: bool) {
-        let (should_show, idx, list_clone) = {
-            let mut st = self.state.lock().unwrap();
-            if st.sync_manglish != word {
-                return;
-            }
+    fn apply_suggestions(
+        &self,
+        gen_id: u64,
+        word: &str,
+        suggestions: Vec<String>,
+        preserve_selection: bool,
+    ) {
+        let mut st = self.state.lock().unwrap();
+        if st.generation != gen_id || st.sync_manglish != word {
+            return;
+        }
 
-            let prev_item = if preserve_selection && st.selected_index < st.suggestions.len() {
-                Some(st.suggestions[st.selected_index].clone())
-            } else {
-                None
-            };
-
-            let restored = prev_item
-                .and_then(|item| suggestions.iter().position(|s| s == &item))
-                .unwrap_or(0);
-
-            st.displayed_manglish = word.to_string();
-            st.suggestions = suggestions;
-            st.selected_index = restored;
-            (!st.suggestions.is_empty(), restored, st.suggestions.clone())
+        let prev_item = if preserve_selection && st.selected_index < st.suggestions.len() {
+            Some(st.suggestions[st.selected_index].clone())
+        } else {
+            None
         };
+
+        let restored = prev_item
+            .and_then(|item| suggestions.iter().position(|s| s == &item))
+            .unwrap_or(0);
+
+        st.displayed_manglish = word.to_string();
+        st.suggestions = suggestions;
+        st.selected_index = restored;
+        let should_show = !st.suggestions.is_empty();
 
         self.hook.set_popup_visible(should_show);
         if should_show {
             self.popup.send(PopupCommand::Show {
                 manglish: word.to_string(),
-                suggestions: list_clone,
-                selected_index: idx,
+                suggestions: st.suggestions.clone(),
+                selected_index: restored,
             });
         } else {
             self.popup.send(PopupCommand::Hide);
@@ -274,27 +284,25 @@ impl AppOrchestrator {
     }
 
     fn move_selection(&self, delta: i32) {
-        let payload = {
-            let mut st = self.state.lock().unwrap();
-            let count = st.suggestions.len();
-            if count == 0 {
-                return;
-            }
-            let cur = st.selected_index as isize;
-            let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
-            st.selected_index = next;
-            (st.displayed_manglish.clone(), st.suggestions.clone(), next)
-        };
+        let mut st = self.state.lock().unwrap();
+        let count = st.suggestions.len();
+        if count == 0 {
+            return;
+        }
+        let cur = st.selected_index as isize;
+        let next = (cur + delta as isize).rem_euclid(count as isize) as usize;
+        st.selected_index = next;
+        st.user_moved_selection = true;
 
         self.popup.send(PopupCommand::Show {
-            manglish: payload.0,
-            suggestions: payload.1,
-            selected_index: payload.2,
+            manglish: st.displayed_manglish.clone(),
+            suggestions: st.suggestions.clone(),
+            selected_index: next,
         });
     }
 
     fn insert_selection(&self, trailing_text: &str) {
-        let (manglish, chosen) = {
+        let (manglish, chosen, manual_pick) = {
             let mut st = self.state.lock().unwrap();
             st.generation += 1;
             let manglish = std::mem::take(&mut st.sync_manglish);
@@ -306,14 +314,17 @@ impl AppOrchestrator {
             } else {
                 None
             };
+            let manual_pick = chosen.is_some() && st.user_moved_selection;
             st.displayed_manglish.clear();
             st.suggestions.clear();
             st.selected_index = 0;
-            (manglish, chosen)
-        };
+            st.user_moved_selection = false;
 
-        self.hook.set_popup_visible(false);
-        self.popup.send(PopupCommand::Hide);
+            self.hook.set_popup_visible(false);
+            self.popup.send(PopupCommand::Hide);
+
+            (manglish, chosen, manual_pick)
+        };
 
         if manglish.trim().is_empty() {
             if !trailing_text.is_empty() {
@@ -322,12 +333,18 @@ impl AppOrchestrator {
             return;
         }
 
-        let mut malayalam = chosen.unwrap_or_else(|| SimpleMozhiParser::parse(&manglish));
+        let mut malayalam = chosen.unwrap_or_else(|| {
+            self.engine
+                .get_instant_suggestions(&manglish)
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| SimpleMozhiParser::parse(&manglish))
+        });
         if malayalam.trim().is_empty() {
             malayalam = manglish.clone();
         }
 
-        let _ = self.db_tx.send((manglish.clone(), malayalam.clone()));
+        let _ = self.db_tx.send((manglish.clone(), malayalam.clone(), manual_pick));
 
         let (fml_enabled, ml_enabled) = self
             .prefs

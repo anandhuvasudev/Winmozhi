@@ -1,29 +1,28 @@
-use crate::history_db::SqliteHistoryDatabase;
+use crate::learned_store::LearnedStore;
 use crate::mozhi_parser::SimpleMozhiParser;
-use crate::offline_engine::TrieOfflineEngine;
+use crate::offline_engine::FstOfflineEngine;
 use crate::online_engine::GoogleOnlineEngine;
 use std::sync::Arc;
 
 pub struct HybridTransliterationEngine {
-    pub offline: Arc<TrieOfflineEngine>,
+    pub offline: Arc<FstOfflineEngine>,
     pub online: Arc<GoogleOnlineEngine>,
-    pub history: Arc<SqliteHistoryDatabase>,
+    pub learned: Arc<LearnedStore>,
 }
 
 impl HybridTransliterationEngine {
     pub fn new(
-        offline: Arc<TrieOfflineEngine>,
+        offline: Arc<FstOfflineEngine>,
         online: Arc<GoogleOnlineEngine>,
-        history: Arc<SqliteHistoryDatabase>,
+        learned: Arc<LearnedStore>,
     ) -> Self {
         Self {
             offline,
             online,
-            history,
+            learned,
         }
     }
 
-    /// Instant local suggestions (History DB + Offline Trie/Corpus + SimpleMozhiParser).
     pub fn get_instant_suggestions(&self, manglish: &str) -> Vec<String> {
         let trimmed = manglish.trim();
         if trimmed.is_empty() {
@@ -32,12 +31,12 @@ impl HybridTransliterationEngine {
 
         let mut results: Vec<String> = Vec::with_capacity(7);
 
-        // 1. User learned history first
-        for w in self.history.find_suggestions(trimmed, 4) {
+        // 1. Learned user vocabulary (lock-free RAM: exact + prefix + phonetic skeleton)
+        for w in self.learned.find_suggestions(trimmed, 4) {
             push_unique(&mut results, w);
         }
 
-        // 2. Offline corpus/Trie
+        // 2. Embedded FST corpus (exact + prefix + skeleton + Levenshtein typo tolerance)
         for w in self.offline.find_suggestions(trimmed, 5) {
             if results.len() >= 7 {
                 break;
@@ -45,10 +44,12 @@ impl HybridTransliterationEngine {
             push_unique(&mut results, w);
         }
 
-        // 3. Phonetic Mozhi parser fallback
-        let parsed = SimpleMozhiParser::parse(trimmed);
-        if !parsed.is_empty() && results.len() < 7 {
-            push_unique(&mut results, parsed);
+        // 3. Upgraded SimpleMozhiParser shortcuts + variants
+        for w in SimpleMozhiParser::parse_variants(trimmed) {
+            if results.len() >= 7 {
+                break;
+            }
+            push_unique(&mut results, w);
         }
 
         results
@@ -58,7 +59,6 @@ impl HybridTransliterationEngine {
         self.online.get_suggestions(manglish)
     }
 
-    /// Mirrors PopupViewModel.MergeSuggestionsAsync
     pub fn merge_suggestions(
         instant: &[String],
         online: &[String],

@@ -6,7 +6,6 @@ members = [
     "crates/winmozhi-popup",
     "crates/winmozhi-app",
 ]
-
 [workspace.package]
 version = "2.0.0"
 edition = "2024"
@@ -21,25 +20,21 @@ windows = { version = "0.101", features = [
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
 ] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+fst = { version = "0.4", features = ["levenshtein"] }
+redb = "4.4"
+postcard = { version = "1", features = ["alloc"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3.6"
 crossbeam-channel = "0.5"
 arc-swap = "1.9"
-slint = { version = "1.19", features = [
-    "raw-window-handle-06",
-    "backend-winit",
-    "renderer-femtovg-wgpu",
-] }
-slint-build = "1.19"
-tray-icon = "0.28"
+getrandom = "0.4"
+
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
 strip = true
-panic = "unwind" # Keep unwind so our crash.log panic hook still captures stack details
-
-[profile.dev.package."*"]
-opt-level = 2
+panic = "unwind"

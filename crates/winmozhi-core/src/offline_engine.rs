@@ -1,173 +1,36 @@
-use crate::models::app_data_dir;
-use arc_swap::ArcSwap;
-use rusqlite::{params, Connection, OpenFlags};
-use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use crate::phonetic::phonetic_skeleton;
+use fst::automaton::Levenshtein;
+use fst::{IntoStreamer, Map, Streamer};
+use serde::{Deserialize, Serialize};
 
-static EMBEDDED_CORPUS_DB: &[u8] = include_bytes!("../../../assets/OfflineCorpus.db");
+static EXACT_FST_BYTES: &[u8] = include_bytes!("../../../assets/corpus_exact.fst");
+static SKEL_FST_BYTES: &[u8] = include_bytes!("../../../assets/corpus_skel.fst");
+static CORPUS_DATA_BYTES: &[u8] = include_bytes!("../../../assets/corpus_data.bin");
 
-#[derive(Default)]
-struct TrieNode {
-    children: HashMap<u8, usize>,
-    words: Vec<(String, i32)>,
+#[derive(Serialize, Deserialize)]
+struct CorpusData {
+    exact_groups: Vec<Vec<(String, u32)>>,
+    skel_groups: Vec<Vec<(String, u32)>>,
 }
 
-#[derive(Default)]
-pub struct PrefixTrie {
-    nodes: Vec<TrieNode>,
+pub struct FstOfflineEngine {
+    exact_fst: Map<&'static [u8]>,
+    skel_fst: Map<&'static [u8]>,
+    data: CorpusData,
 }
 
-impl PrefixTrie {
+impl FstOfflineEngine {
     pub fn new() -> Self {
-        Self {
-            nodes: vec![TrieNode::default()],
-        }
-    }
-
-    pub fn insert(&mut self, key: &str, malayalam: String, frequency: i32) {
-        let mut cur = 0;
-        for &b in key.as_bytes() {
-            let next = if let Some(&idx) = self.nodes[cur].children.get(&b) {
-                idx
-            } else {
-                let idx = self.nodes.len();
-                self.nodes.push(TrieNode::default());
-                self.nodes[cur].children.insert(b, idx);
-                idx
-            };
-            cur = next;
-        }
-        self.nodes[cur].words.push((malayalam, frequency));
-        self.nodes[cur].words.sort_by(|a, b| b.1.cmp(&a.1));
-    }
-
-    pub fn search(&self, prefix: &str, limit: usize) -> Vec<String> {
-        let mut cur = 0;
-        for &b in prefix.as_bytes() {
-            let Some(&next) = self.nodes[cur].children.get(&b) else {
-                return Vec::new();
-            };
-            cur = next;
-        }
-
-        let mut results: Vec<(String, i32, bool)> = Vec::new();
-        // Exact matches at current node get priority
-        for (w, freq) in &self.nodes[cur].words {
-            results.push((w.clone(), *freq, true));
-        }
-        self.collect_descendants(cur, &mut results, 40);
-
-        results.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
-
-        let mut deduped = Vec::with_capacity(limit);
-        for (w, _, _) in results {
-            if !deduped.contains(&w) {
-                deduped.push(w);
-                if deduped.len() >= limit {
-                    break;
-                }
-            }
-        }
-        deduped
-    }
-
-    fn collect_descendants(
-        &self,
-        node_idx: usize,
-        out: &mut Vec<(String, i32, bool)>,
-        cap: usize,
-    ) {
-        if out.len() >= cap {
-            return;
-        }
-        for &child in self.nodes[node_idx].children.values() {
-            for (w, freq) in &self.nodes[child].words {
-                out.push((w.clone(), *freq, false));
-                if out.len() >= cap {
-                    return;
-                }
-            }
-            self.collect_descendants(child, out, cap);
-            if out.len() >= cap {
-                return;
-            }
-        }
-    }
-}
-
-pub struct TrieOfflineEngine {
-    trie: ArcSwap<PrefixTrie>,
-    corpus_conn: Mutex<Option<Connection>>,
-}
-
-impl TrieOfflineEngine {
-    pub fn new() -> Self {
-        let db_path = Self::ensure_corpus_extracted();
-        let conn = db_path
-            .as_deref()
-            .and_then(|p| Connection::open_with_flags(p, OpenFlags::SQLITE_OPEN_READ_ONLY).ok());
+        let exact_fst = Map::new(EXACT_FST_BYTES).expect("Invalid corpus_exact.fst");
+        let skel_fst = Map::new(SKEL_FST_BYTES).expect("Invalid corpus_skel.fst");
+        let data: CorpusData =
+            postcard::from_bytes(CORPUS_DATA_BYTES).expect("Invalid corpus_data.bin");
 
         Self {
-            trie: ArcSwap::from_pointee(PrefixTrie::new()),
-            corpus_conn: Mutex::new(conn),
+            exact_fst,
+            skel_fst,
+            data,
         }
-    }
-
-    fn ensure_corpus_extracted() -> Option<PathBuf> {
-        let target = app_data_dir().join("OfflineCorpus.db");
-        let needs_write = match fs::metadata(&target) {
-            Ok(meta) => meta.len() != EMBEDDED_CORPUS_DB.len() as u64,
-            Err(_) => true,
-        };
-        if needs_write {
-            fs::write(&target, EMBEDDED_CORPUS_DB).ok()?;
-        }
-        Some(target)
-    }
-
-    /// Mirrors Phase 3 starter word loading: top 2,000 words into fast in-memory Trie.
-    pub fn load_starter_dictionary(&self) {
-        let Ok(guard) = self.corpus_conn.lock() else {
-            return;
-        };
-        let Some(conn) = guard.as_ref() else {
-            return;
-        };
-
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT manglish, malayalam, COALESCE(Frequency, 0)
-             FROM Words
-             WHERE manglish IS NOT NULL AND malayalam IS NOT NULL
-             ORDER BY COALESCE(Frequency, 0) DESC
-             LIMIT 2000",
-        ) else {
-            return;
-        };
-
-        let mut trie = PrefixTrie::new();
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i32>(2)?,
-            ))
-        }) {
-            for row in rows.flatten() {
-                trie.insert(&row.0.to_ascii_lowercase(), row.1, row.2);
-            }
-        }
-
-        self.trie.store(Arc::new(trie));
-    }
-
-    pub fn load_words(&self, words: &[(String, String, i32)]) {
-        let mut trie = PrefixTrie::new();
-        for (en, ml, freq) in words {
-            trie.insert(&en.to_ascii_lowercase(), ml.clone(), *freq);
-        }
-        self.trie.store(Arc::new(trie));
     }
 
     pub fn find_suggestions(&self, manglish: &str, limit: usize) -> Vec<String> {
@@ -176,68 +39,214 @@ impl TrieOfflineEngine {
             return Vec::new();
         }
 
-        // 1. Check fast in-memory Trie first
-        let mut results = self.trie.load().search(&key, limit);
-        if results.len() >= limit {
-            return results;
+        let mut scored: Vec<(String, u32)> = Vec::with_capacity(16);
+
+        // 1. Exact FST match (highest weight)
+        if let Some(idx) = self.exact_fst.get(key.as_bytes()) {
+            if let Some(group) = self.data.exact_groups.get(idx as usize) {
+                for (ml, freq) in group {
+                    scored.push((ml.clone(), freq.saturating_add(1_000_000)));
+                }
+            }
         }
 
-        // 2. Fallback to indexed SQLite corpus for words outside the top 2,000
-        if let Ok(guard) = self.corpus_conn.lock() {
-            if let Some(conn) = guard.as_ref() {
-                if let Some(db_hits) = query_corpus_db(conn, &key, limit) {
-                    for w in db_hits {
-                        if !results.contains(&w) {
-                            results.push(w);
-                            if results.len() >= limit {
-                                break;
-                            }
-                        }
+        // 2. Prefix FST range stream
+        if scored.len() < limit {
+            let mut stream = match next_prefix_bound(&key) {
+                Some(upper) => self
+                    .exact_fst
+                    .range()
+                    .ge(key.as_bytes())
+                    .lt(upper.as_bytes())
+                    .into_stream(),
+                None => self.exact_fst.range().ge(key.as_bytes()).into_stream(),
+            };
+
+            let mut scanned = 0usize;
+            while let Some((fst_key, idx)) = stream.next() {
+                if !fst_key.starts_with(key.as_bytes()) {
+                    break;
+                }
+                if let Some(group) = self.data.exact_groups.get(idx as usize) {
+                    for (ml, freq) in group.iter().take(2) {
+                        scored.push((ml.clone(), freq.saturating_add(10_000)));
+                    }
+                }
+                scanned += 1;
+                if scanned >= 25 {
+                    break;
+                }
+            }
+        }
+
+        // 3. Phonetic skeleton FST match (handles spelling variants like sugham/sukham)
+        let skel = phonetic_skeleton(&key);
+        if !skel.is_empty() {
+            if let Some(idx) = self.skel_fst.get(skel.as_bytes()) {
+                if let Some(group) = self.data.skel_groups.get(idx as usize) {
+                    for (ml, freq) in group.iter().take(4) {
+                        scored.push((ml.clone(), freq.saturating_add(5_000)));
                     }
                 }
             }
         }
 
-        results
+        // 4. Levenshtein distance-1 fuzzy search on exact FST
+        if key.len() >= 4 && scored.len() < limit {
+            if let Ok(lev) = Levenshtein::new(&key, 1) {
+                let mut stream = self.exact_fst.search(lev).into_stream();
+                let mut fuzzy_scanned = 0usize;
+                while let Some((_, idx)) = stream.next() {
+                    if let Some(group) = self.data.exact_groups.get(idx as usize) {
+                        if let Some((ml, freq)) = group.first() {
+                            scored.push((ml.clone(), *freq));
+                        }
+                    }
+                    fuzzy_scanned += 1;
+                    if fuzzy_scanned >= 15 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 4b. Levenshtein distance-1 fuzzy search on phonetic skeleton FST
+        // (catches dropped vowels against long-vowel corpus keys like "malaylam" -> "malayaalam")
+        if skel.len() >= 4 && scored.len() < limit {
+            if let Ok(lev) = Levenshtein::new(&skel, 1) {
+                let mut stream = self.skel_fst.search(lev).into_stream();
+                let mut fuzzy_scanned = 0usize;
+                while let Some((_, idx)) = stream.next() {
+                    if let Some(group) = self.data.skel_groups.get(idx as usize) {
+                        if let Some((ml, freq)) = group.first() {
+                            scored.push((ml.clone(), (*freq / 2).max(1)));
+                        }
+                    }
+                    fuzzy_scanned += 1;
+                    if fuzzy_scanned >= 15 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        // 5. Fallback for typos in prefixes of longer inflected corpus words (only when 1-4b found nothing)
+        if scored.is_empty() && key.is_ascii() && key.len() >= 5 {
+            if skel.len() >= 6 {
+                if let Ok(lev) = Levenshtein::new(&skel, 2) {
+                    let mut stream = self.skel_fst.search(lev).into_stream();
+                    let mut fuzzy_scanned = 0usize;
+                    while let Some((_, idx)) = stream.next() {
+                        if let Some(group) = self.data.skel_groups.get(idx as usize) {
+                            if let Some((ml, freq)) = group.first() {
+                                scored.push((ml.clone(), (*freq / 4).max(1)));
+                            }
+                        }
+                        fuzzy_scanned += 1;
+                        if fuzzy_scanned >= 10 {
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if scored.is_empty() {
+                let kb = key.as_bytes();
+                for anchor_len in [5usize, 4] {
+                    if key.len() < anchor_len {
+                        continue;
+                    }
+                    let anchor = &key[..anchor_len];
+                    let mut stream = match next_prefix_bound(anchor) {
+                        Some(upper) => self
+                            .exact_fst
+                            .range()
+                            .ge(anchor.as_bytes())
+                            .lt(upper.as_bytes())
+                            .into_stream(),
+                        None => self.exact_fst.range().ge(anchor.as_bytes()).into_stream(),
+                    };
+
+                    let mut scanned = 0usize;
+                    while let Some((fst_key, idx)) = stream.next() {
+                        if !fst_key.starts_with(anchor.as_bytes()) {
+                            break;
+                        }
+                        if fst_key.len() >= kb.len().saturating_sub(1) {
+                            let is_fuzzy_prefix = [
+                                kb.len().saturating_sub(1),
+                                kb.len(),
+                                kb.len() + 1,
+                            ]
+                            .into_iter()
+                            .filter(|&l| l <= fst_key.len())
+                            .any(|l| levenshtein_bytes(kb, &fst_key[..l]) <= 1);
+
+                            if is_fuzzy_prefix {
+                                if let Some(group) = self.data.exact_groups.get(idx as usize) {
+                                    if let Some((ml, freq)) = group.first() {
+                                        scored.push((ml.clone(), (*freq / 4).max(1)));
+                                    }
+                                }
+                            }
+                        }
+                        scanned += 1;
+                        if scanned >= 400 || scored.len() >= limit {
+                            break;
+                        }
+                    }
+
+                    if !scored.is_empty() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        scored.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut out = Vec::with_capacity(limit);
+        for (ml, _) in scored {
+            if !out.contains(&ml) {
+                out.push(ml);
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
     }
 }
 
-impl Default for TrieOfflineEngine {
+impl Default for FstOfflineEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-fn query_corpus_db(conn: &Connection, key: &str, limit: usize) -> Option<Vec<String>> {
-    let mut upper_bytes = key.as_bytes().to_vec();
-    let mut upper = None;
-    while let Some(last) = upper_bytes.pop() {
+fn next_prefix_bound(prefix: &str) -> Option<String> {
+    let mut bytes = prefix.as_bytes().to_vec();
+    while let Some(last) = bytes.pop() {
         if last < u8::MAX {
-            upper_bytes.push(last + 1);
-            upper = String::from_utf8(upper_bytes).ok();
-            break;
+            bytes.push(last + 1);
+            return String::from_utf8(bytes).ok();
         }
     }
-    let upper = upper?;
-
-    let mut stmt = conn
-        .prepare_cached(
-            "SELECT malayalam
-             FROM Words
-             WHERE manglish >= ?1 AND manglish < ?2
-             ORDER BY (CASE WHEN manglish = ?1 THEN 0 ELSE 1 END),
-                      COALESCE(Frequency, 0) DESC
-             LIMIT ?3",
-        )
-        .ok()?;
-
-    let rows = stmt
-        .query_map(params![key, upper, limit as i64], |r| r.get::<_, String>(0))
-        .ok()?;
-    Some(rows.filter_map(Result::ok).collect())
+    None
 }
 
-/// Helper for tests using an explicit DB path
-pub fn open_corpus_for_test(path: &Path) -> rusqlite::Result<Connection> {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+fn levenshtein_bytes(a: &[u8], b: &[u8]) -> usize {
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, &ca) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1)
+                .min(curr[j] + 1)
+                .min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
 }

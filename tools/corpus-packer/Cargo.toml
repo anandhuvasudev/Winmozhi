@@ -1,0 +1,10 @@
+[package]
+name = "corpus-packer"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+fst = "0.4"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }

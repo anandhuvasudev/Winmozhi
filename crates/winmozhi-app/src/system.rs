@@ -17,7 +17,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassExW,
+    CreateWindowExW,  DestroyWindow, PostMessageW, RegisterClassExW,
     HWND_MESSAGE, SW_SHOWNORMAL, WM_APP, WNDCLASSEXW,
 };
 use windows::core::{w, PCWSTR};

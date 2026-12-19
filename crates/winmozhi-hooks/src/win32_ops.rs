@@ -109,7 +109,12 @@ pub fn get_caret_position() -> Option<CaretPoint> {
             return None;
         }
 
-        if gui.hwndCaret.0.is_null() {
+        if gui.hwndCaret.0.is_null()
+            || (gui.rcCaret.left == 0
+                && gui.rcCaret.top == 0
+                && gui.rcCaret.right == 0
+                && gui.rcCaret.bottom == 0)
+        {
             return None;
         }
 

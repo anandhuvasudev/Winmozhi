@@ -8,14 +8,13 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
-use std::thread;
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostMessageW};
 use windows_reactor::*;
 use winmozhi_core::{
-    GoogleOnlineEngine, HybridTransliterationEngine, LocalPreferences, SqliteHistoryDatabase,
-    TrieOfflineEngine,
+    FstOfflineEngine, GoogleOnlineEngine, HybridTransliterationEngine, LearnedStore,
+    LocalPreferences,
 };
 use winmozhi_hooks::KeyboardHookService;
 use winmozhi_popup::{PopupCommand, PopupController};
@@ -56,7 +55,7 @@ unsafe extern "system" fn bridge_wnd_proc(
 
 struct AppServices {
     prefs: Arc<RwLock<LocalPreferences>>,
-    history_db: Arc<SqliteHistoryDatabase>,
+    history_db: Arc<LearnedStore>,
     hook: Arc<KeyboardHookService>,
     popup: Arc<PopupController>,
     _orchestrator: Arc<AppOrchestrator>,
@@ -334,7 +333,7 @@ impl Component for SettingsWindow {
                 }
             }
             WinMsg::ClearHistory => {
-                let _ = self.services.history_db.clear_history();
+                self.services.history_db.clear_history();
                 self.history_status = "History cleared successfully!".to_string();
                 self._clear_timer =
                     Some(context.set_timeout(Duration::from_secs(3), WinMsg::ClearHistoryBanner));
@@ -839,23 +838,17 @@ fn main() {
 
     let initial_prefs = LocalPreferences::load();
     let prefs = Arc::new(RwLock::new(initial_prefs.clone()));
-    let icon_path = system::ensure_icon_file();
+    winmozhi_core::telemetry::start_heartbeat_loop(Arc::clone(&prefs));
 
-    let history_db = Arc::new(
-        SqliteHistoryDatabase::open_default().expect("Failed to open Winmozhi history database"),
-    );
-    let offline_engine = Arc::new(TrieOfflineEngine::new());
+    let icon_path = system::ensure_icon_file();
+    let history_db = Arc::new(LearnedStore::open_default());
+    let offline_engine = Arc::new(FstOfflineEngine::new());
     let online_engine = Arc::new(GoogleOnlineEngine::new());
     let hybrid_engine = Arc::new(HybridTransliterationEngine::new(
         Arc::clone(&offline_engine),
         online_engine,
         Arc::clone(&history_db),
     ));
-
-    let offline_bg = Arc::clone(&offline_engine);
-    thread::spawn(move || {
-        offline_bg.load_starter_dictionary();
-    });
 
     let popup = Arc::new(PopupController::start(initial_prefs.clone()));
     let mut raw_hook = KeyboardHookService::new(initial_prefs.is_hook_enabled);

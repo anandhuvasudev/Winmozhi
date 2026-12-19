@@ -24,6 +24,7 @@ pub struct HookStateMachine {
     pub ctrl_down: bool,
     pub shift_down: bool,
     pub alt_down: bool,
+    pub win_down: bool,
     pub enabled: bool,
     pub popup_visible: bool,
     pub last_fg_hwnd: usize,
@@ -37,7 +38,23 @@ impl HookStateMachine {
         }
     }
 
+    pub fn unstick_modifiers(&mut self, ctrl: bool, shift: bool, alt: bool, win: bool) {
+        if self.ctrl_down && !ctrl {
+            self.ctrl_down = false;
+        }
+        if self.shift_down && !shift {
+            self.shift_down = false;
+        }
+        if self.alt_down && !alt {
+            self.alt_down = false;
+        }
+        if self.win_down && !win {
+            self.win_down = false;
+        }
+    }
+
     pub fn clear_buffer(&mut self, events: &mut Vec<HookEvent>) {
+        self.popup_visible = false;
         if !self.buffer.is_empty() {
             self.buffer.clear();
             events.push(HookEvent::WordTyped(String::new()));
@@ -72,6 +89,14 @@ impl HookStateMachine {
                 self.alt_down = is_keydown;
                 return (KeyDecision::PassThrough, events);
             }
+            0x5B | 0x5C => {
+                // VK_LWIN / VK_RWIN
+                self.win_down = is_keydown;
+                if is_keydown {
+                    self.clear_buffer(&mut events);
+                }
+                return (KeyDecision::PassThrough, events);
+            }
             _ => {}
         }
 
@@ -98,8 +123,8 @@ impl HookStateMachine {
             return (KeyDecision::PassThrough, events);
         }
 
-        // Do not intercept shortcuts like Ctrl+C, Ctrl+V, Alt+Tab
-        if self.ctrl_down || self.alt_down {
+        // Do not intercept shortcuts like Ctrl+C, Ctrl+V, Alt+Tab, Win+R
+        if self.ctrl_down || self.alt_down || self.win_down {
             self.clear_buffer(&mut events);
             return (KeyDecision::PassThrough, events);
         }

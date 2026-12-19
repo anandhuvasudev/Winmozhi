@@ -14,7 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CAPITAL};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CAPITAL, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetForegroundWindow, GetMessageW, PostThreadMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
@@ -184,11 +186,28 @@ unsafe extern "system" fn low_level_keyboard_proc(
     let caps_on = unsafe { (GetKeyState(VK_CAPITAL.0 as i32) & 1) != 0 };
     let fg_hwnd = unsafe { GetForegroundWindow().0 as usize };
 
+    let vk = kb.vkCode as u16;
+    let is_modifier = matches!(
+        vk,
+        0x10 | 0xA0 | 0xA1 | 0x11 | 0xA2 | 0xA3 | 0x12 | 0xA4 | 0xA5 | 0x5B | 0x5C
+    );
+
     let (decision, events) = {
         let Ok(mut st) = runtime.state.lock() else {
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         };
-        st.handle_key(kb.vkCode as u16, is_keydown, caps_on, fg_hwnd)
+        if !is_modifier {
+            unsafe {
+                st.unstick_modifiers(
+                    GetAsyncKeyState(VK_CONTROL.0 as i32) < 0,
+                    GetAsyncKeyState(VK_SHIFT.0 as i32) < 0,
+                    GetAsyncKeyState(VK_MENU.0 as i32) < 0,
+                    GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+                        || GetAsyncKeyState(VK_RWIN.0 as i32) < 0,
+                );
+            }
+        }
+        st.handle_key(vk, is_keydown, caps_on, fg_hwnd)
     };
 
     for ev in events {

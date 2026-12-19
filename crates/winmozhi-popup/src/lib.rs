@@ -12,7 +12,8 @@ use winmozhi_hooks::{get_caret_position, get_cursor_position};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmExtendFrameIntoClientArea, DwmSetWindowAttribute, DWMSBT_TRANSIENTWINDOW,
-    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_SYSTEMBACKDROP_TYPE, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
@@ -137,6 +138,20 @@ struct WindowState {
     tracking_mouse: bool,
 }
 
+fn apply_backdrop_theme(hwnd: HWND, bg_hex: &str) {
+    let c = layout::parse_hex_color(bg_hex, (0.11, 0.11, 0.11));
+    let luma = 0.299 * c.r + 0.587 * c.g + 0.114 * c.b;
+    let dark: i32 = if luma < 0.5 { 1 } else { 0 };
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &dark as *const _ as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 fn run_popup_window_loop(
     initial_prefs: LocalPreferences,
     cmd_rx: Receiver<PopupCommand>,
@@ -209,6 +224,8 @@ fn run_popup_window_loop(
             let alpha = (initial_prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
         }
+
+        apply_backdrop_theme(hwnd, &initial_prefs.popup_background_color);
 
         let renderer = PopupRenderer::new(supports_acrylic, initial_prefs)
             .expect("Failed to initialize Direct2D/DirectWrite");
@@ -352,6 +369,7 @@ fn process_pending_commands(state: &mut WindowState) {
                         let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), alpha, LWA_ALPHA);
                     }
                 }
+                apply_backdrop_theme(state.hwnd, &prefs.popup_background_color);
                 state.renderer.update_preferences(prefs);
                 if state.is_visible {
                     unsafe {
@@ -436,18 +454,26 @@ fn process_pending_commands(state: &mut WindowState) {
                     state.renderer.resize(rect.width as u32, rect.height as u32);
                     state.is_visible = true;
                 } else {
-                    // Already anchored for this word: resize height smoothly without jumping X/Y
+                    // Already anchored for this word: resize height smoothly and keep within work area
                     let scaled_w = (layout::LOGICAL_WIDTH as f64 * state.scale_factor).round() as i32;
                     let scaled_h = (logical_h as f64 * state.scale_factor).round() as i32;
+                    let mut flags = SWP_NOACTIVATE | SWP_NOZORDER;
+                    let mut new_y = state.anchor_y;
+                    if new_y + scaled_h > state.work_area.bottom {
+                        new_y = (state.work_area.bottom - scaled_h).max(state.work_area.top);
+                        state.anchor_y = new_y;
+                    } else {
+                        flags |= SWP_NOMOVE;
+                    }
                     unsafe {
                         let _ = SetWindowPos(
                             state.hwnd,
                             None,
-                            0,
-                            0,
+                            state.anchor_x,
+                            new_y,
                             scaled_w,
                             scaled_h,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOZORDER,
+                            flags,
                         );
                     }
                     state.renderer.resize(scaled_w as u32, scaled_h as u32);
@@ -527,7 +553,7 @@ mod tests {
         assert!(rect.y < 1020); // flipped above caret
     }
 
-   #[test]
+    #[test]
     fn row_hit_testing_accounts_for_header() {
         assert_eq!(hit_test_row(10.0, 5), None); // inside header
         assert_eq!(hit_test_row(35.0, 5), Some(0));

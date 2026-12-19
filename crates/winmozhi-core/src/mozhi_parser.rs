@@ -1,4 +1,4 @@
-/// Phonetic Manglish -> Malayalam parser following Mozhi rules.
+/// Phonetic Manglish -> Malayalam parser following Mozhi rules + everyday shortcuts.
 pub struct SimpleMozhiParser;
 
 #[derive(Clone, Copy)]
@@ -9,6 +9,50 @@ enum AtomKind {
 
 impl SimpleMozhiParser {
     pub fn parse(input: &str) -> String {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if let Some(shortcut) = casual_shortcut(trimmed) {
+            return shortcut.to_string();
+        }
+        Self::parse_phonetic(trimmed)
+    }
+
+    /// Generates primary + common alternate Malayalam spellings for offline usage.
+    pub fn parse_variants(input: &str) -> Vec<String> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(3);
+        let primary = Self::parse(trimmed);
+        if !primary.is_empty() {
+            out.push(primary);
+        }
+
+        let phonetic = Self::parse_phonetic(trimmed);
+        if !phonetic.is_empty() && !out.contains(&phonetic) {
+            out.push(phonetic);
+        }
+
+        if let Some(stem) = trimmed.strip_suffix("llam") {
+            let alt = format!("{stem}LLam");
+            let parsed_alt = Self::parse_phonetic(&alt);
+            if !parsed_alt.is_empty() && !out.contains(&parsed_alt) {
+                out.push(parsed_alt);
+            }
+        } else if let Some(stem) = trimmed.strip_suffix("lam") {
+            let alt = format!("{stem}Lam");
+            let parsed_alt = Self::parse_phonetic(&alt);
+            if !parsed_alt.is_empty() && !out.contains(&parsed_alt) {
+                out.push(parsed_alt);
+            }
+        }
+        out
+    }
+
+    pub fn parse_phonetic(input: &str) -> String {
         if input.is_empty() {
             return String::new();
         }
@@ -32,7 +76,6 @@ impl SimpleMozhiParser {
                     }
                     AtomKind::Consonant(cons) => {
                         if let Some(prev) = pending_consonant.take() {
-                            // Flush previous consonant with virama or anuswara before next consonant
                             flush_before_consonant(prev, cons, &mut out);
                         }
                         pending_consonant = Some(cons);
@@ -40,7 +83,6 @@ impl SimpleMozhiParser {
                 }
                 i += token_len;
             } else {
-                // Non-transliterated char (digit, punctuation, space, etc.)
                 if let Some(prev) = pending_consonant.take() {
                     flush_at_boundary(prev, &mut out);
                 }
@@ -58,14 +100,60 @@ impl SimpleMozhiParser {
     }
 }
 
+fn casual_shortcut(word: &str) -> Option<&'static str> {
+    match word.to_ascii_lowercase().as_str() {
+        "njan" | "njaan" => Some("ഞാൻ"),
+        "nammal" => Some("നമ്മൾ"),
+        "ningal" => Some("നിങ്ങൾ"),
+        "malayalam" => Some("മലയാളം"),
+        "keralam" => Some("കേരളം"),
+        "namaskaram" | "namaskaaram" => Some("നമസ്കാരം"),
+        "sukham" | "sugham" => Some("സുഖം"),
+        "sukhamano" | "sukhamaano" | "sughamano" => Some("സുഖമാണോ"),
+        "sukhamaanu" | "sukhamanu" => Some("സുഖമാണ്"),
+        "evide" | "evde" => Some("എവിടെ"),
+        "entha" | "enthaa" => Some("എന്താ"),
+        "enthu" => Some("എന്ത്"),
+        "enthina" | "enthinaa" => Some("എന്തിനാ"),
+        "engane" => Some("എങ്ങനെ"),
+        "eppol" | "eppo" => Some("എപ്പോൾ"),
+        "ippol" | "ippo" => Some("ഇപ്പോൾ"),
+        "nanni" => Some("നന്ദി"),
+        "shari" | "sari" => Some("ശരി"),
+        "pakshe" => Some("പക്ഷേ"),
+        "pinne" => Some("പിന്നെ"),
+        "kaanam" | "kanam" => Some("കാണാം"),
+        "pokaam" | "pokam" => Some("പോകാം"),
+        "varaam" | "varam" => Some("വരാം"),
+        "cheyyam" | "cheyam" => Some("ചെയ്യാം"),
+        "ariyilla" | "ariyathilla" => Some("അറിയില്ല"),
+        "ariyaam" | "ariyam" => Some("അറിയാം"),
+        "manasilayo" | "manasilaayo" => Some("മനസ്സിലായോ"),
+        "ishtam" => Some("ഇഷ്ടം"),
+        "sneham" => Some("സ്നേഹം"),
+        "veedu" => Some("വീട്"),
+        "vellam" => Some("വെള്ളം"),
+        "aanu" | "anu" => Some("ആണ്"),
+        "undo" => Some("ഉണ്ടോ"),
+        "undu" => Some("ഉണ്ട്"),
+        "illa" => Some("ഇല്ല"),
+        "mathi" => Some("മതി"),
+        "venam" => Some("വേണം"),
+        "venda" => Some("വേണ്ട"),
+        "achan" => Some("അച്ഛൻ"),
+        "chettan" | "chetan" => Some("ചേട്ടൻ"),
+        "chechi" => Some("ചേച്ചി"),
+        "kutti" => Some("കുട്ടി"),
+        _ => None,
+    }
+}
+
 fn flush_before_consonant(prev: &str, next: &str, out: &mut String) {
     match prev {
-        // 'm' becomes anuswara before non-labial/non-nasal consonants (e.g., samsaram -> സംസാരം)
         "മ" if !matches!(next, "മ" | "പ" | "ഫ" | "ബ" | "ഭ" | "യ" | "വ") => {
             out.push('ം');
         }
-        // 'n' stays ന+് before dentals (swantham -> സ്വന്തം, sandhya -> സന്ധ്യ) or geminated ന (nanni -> നന്നി)
-        "ന" if !matches!(next, "ത" | "ഥ" | "ദ" | "ധ" | "ന" | "റ") => {
+        "ന" if !matches!(next, "ത" | "ഥ" | "ദ" | "ധ" | "ന" | "റ" | "ട") => {
             out.push('ൻ');
         }
         _ => {
@@ -91,14 +179,11 @@ fn flush_at_boundary(prev: &str, out: &mut String) {
 }
 
 fn match_token(s: &str) -> Option<(usize, AtomKind)> {
-    // Longest-match phonetic rules (case-sensitive where Mozhi distinguishes retroflex/aspirated)
     const RULES: &[(&str, AtomKind)] = &[
-        // 3-char clusters & vowels
         ("ksh", AtomKind::Consonant("ക്ഷ")),
         ("chh", AtomKind::Consonant("ഛ")),
         ("thh", AtomKind::Consonant("ഥ")),
         ("shh", AtomKind::Consonant("ഷ")),
-        // 2-char vowels
         ("aa", AtomKind::Vowel { standalone: "ആ", sign: "ാ" }),
         ("ee", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
         ("ii", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
@@ -109,7 +194,6 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         ("au", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
         ("ou", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
         ("ow", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
-        // 2-char consonants
         ("kh", AtomKind::Consonant("ഖ")),
         ("gh", AtomKind::Consonant("ഘ")),
         ("ng", AtomKind::Consonant("ങ്ങ")),
@@ -126,7 +210,6 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         ("Sh", AtomKind::Consonant("ഷ")),
         ("zh", AtomKind::Consonant("ഴ")),
         ("rr", AtomKind::Consonant("റ്റ")),
-        // 1-char uppercase (retroflex / long vowels / special)
         ("A", AtomKind::Vowel { standalone: "ആ", sign: "ാ" }),
         ("I", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
         ("U", AtomKind::Vowel { standalone: "ഊ", sign: "ൂ" }),
@@ -139,13 +222,11 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         ("L", AtomKind::Consonant("ള")),
         ("S", AtomKind::Consonant("ഷ")),
         ("C", AtomKind::Consonant("ഛ")),
-        // 1-char lowercase vowels
         ("a", AtomKind::Vowel { standalone: "അ", sign: "" }),
         ("i", AtomKind::Vowel { standalone: "ഇ", sign: "ി" }),
         ("u", AtomKind::Vowel { standalone: "ഉ", sign: "ു" }),
         ("e", AtomKind::Vowel { standalone: "എ", sign: "െ" }),
         ("o", AtomKind::Vowel { standalone: "ഒ", sign: "ൊ" }),
-        // 1-char lowercase consonants
         ("k", AtomKind::Consonant("ക")),
         ("g", AtomKind::Consonant("ഗ")),
         ("c", AtomKind::Consonant("ച")),
@@ -175,7 +256,6 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         }
     }
 
-    // Fallback for uppercase letters not specially mapped above (e.g., "Njan", "MALAYALAM")
     let first = s.chars().next()?;
     if first.is_ascii_uppercase() {
         let lower = first.to_ascii_lowercase();

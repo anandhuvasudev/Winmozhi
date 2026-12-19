@@ -1,17 +1,15 @@
 use std::sync::Arc;
 use winmozhi_core::{
-    GoogleOnlineEngine, HybridTransliterationEngine, SimpleMozhiParser, SqliteHistoryDatabase,
-    TrieOfflineEngine,
+    FstOfflineEngine, GoogleOnlineEngine, HybridTransliterationEngine, LearnedStore,
+    SimpleMozhiParser,
 };
 use winmozhi_hooks::{HookEvent, KeyboardHookService};
 
 fn main() {
-    let offline = Arc::new(TrieOfflineEngine::new());
-    offline.load_starter_dictionary();
+    let offline = Arc::new(FstOfflineEngine::new());
     let online = Arc::new(GoogleOnlineEngine::new());
-    let history = Arc::new(SqliteHistoryDatabase::open_in_memory().unwrap());
-    let engine = HybridTransliterationEngine::new(offline, online, history);
-
+    let learned = Arc::new(LearnedStore::open_in_memory());
+    let engine = HybridTransliterationEngine::new(offline, online, learned);
     let mut hook = KeyboardHookService::new(true);
     hook.start_hook();
 
