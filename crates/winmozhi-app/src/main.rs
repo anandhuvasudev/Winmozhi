@@ -181,6 +181,8 @@ enum WinMsg {
     TxtColorChanged(Color),
     FontSizeChanged(f64),
     OpacityChanged(f64),
+    FlushPrefs,
+    LockWindowFrame,
     ClearHistory,
     ClearHistoryBanner,
     OpenGuide,
@@ -190,6 +192,8 @@ enum WinMsg {
 
 struct SettingsWindow {
     services: Arc<AppServices>,
+    metrics: system::WindowMetrics,
+    icon_str: String,
     run_at_startup: bool,
     is_online: bool,
     is_fml: bool,
@@ -200,6 +204,9 @@ struct SettingsWindow {
     opacity: f64,
     history_status: String,
     show_guide: bool,
+    lock_attempts: u8,
+    _lock_timer: Option<ComponentTimer>,
+    _save_timer: Option<ComponentTimer>,
     _clear_timer: Option<ComponentTimer>,
 }
 
@@ -207,7 +214,7 @@ impl Component for SettingsWindow {
     type Input = SettingsInput;
     type Message = WinMsg;
 
-    fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
+    fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let prefs = input.services.prefs.read().unwrap().clone();
         let (br, bg, bb) = system::parse_color_hex(&prefs.popup_background_color, (0, 0, 0));
         let (tr, tg, tb) = system::parse_color_hex(&prefs.popup_text_color, (255, 255, 255));
@@ -223,6 +230,8 @@ impl Component for SettingsWindow {
 
         Self {
             services: Arc::clone(&input.services),
+            metrics: system::compute_settings_window_metrics(),
+            icon_str: input.services.icon_path.to_string_lossy().into_owned(),
             run_at_startup: system::is_run_at_startup(),
             is_online: prefs.is_online_engine_enabled,
             is_fml: prefs.is_fml_font_mode_enabled,
@@ -233,6 +242,11 @@ impl Component for SettingsWindow {
             opacity: prefs.popup_opacity,
             history_status: String::new(),
             show_guide,
+            lock_attempts: 0,
+            _lock_timer: Some(
+                context.set_timeout(Duration::from_millis(20), WinMsg::LockWindowFrame),
+            ),
+            _save_timer: None,
             _clear_timer: None,
         }
     }
@@ -291,45 +305,79 @@ impl Component for SettingsWindow {
                 }
             }
             WinMsg::BgColorChanged(c) => {
-                self.bg_color = Color::argb(255, c.r, c.g, c.b);
+                let next = Color::argb(255, c.r, c.g, c.b);
+                if next == self.bg_color {
+                    return;
+                }
+                self.bg_color = next;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_background_color = system::color_to_hex(c.r, c.g, c.b);
-                    let _ = p.save();
                     self.services
                         .popup
                         .send(PopupCommand::UpdatePreferences(p.clone()));
                 }
+                self._save_timer =
+                    Some(context.set_timeout(Duration::from_millis(300), WinMsg::FlushPrefs));
             }
             WinMsg::TxtColorChanged(c) => {
-                self.txt_color = Color::argb(255, c.r, c.g, c.b);
+                let next = Color::argb(255, c.r, c.g, c.b);
+                if next == self.txt_color {
+                    return;
+                }
+                self.txt_color = next;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_text_color = system::color_to_hex(c.r, c.g, c.b);
-                    let _ = p.save();
                     self.services
                         .popup
                         .send(PopupCommand::UpdatePreferences(p.clone()));
                 }
+                self._save_timer =
+                    Some(context.set_timeout(Duration::from_millis(300), WinMsg::FlushPrefs));
             }
             WinMsg::FontSizeChanged(val) => {
                 let sz = (val.round() as u32).clamp(10, 32);
+                if sz == self.font_size {
+                    return;
+                }
                 self.font_size = sz;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_font_size = sz;
-                    let _ = p.save();
                     self.services
                         .popup
                         .send(PopupCommand::UpdatePreferences(p.clone()));
                 }
+                self._save_timer =
+                    Some(context.set_timeout(Duration::from_millis(300), WinMsg::FlushPrefs));
             }
             WinMsg::OpacityChanged(val) => {
-                let op = val.clamp(0.1, 1.0);
+                let op = ((val * 100.0).round() / 100.0).clamp(0.1, 1.0);
+                if (op - self.opacity).abs() < 0.005 {
+                    return;
+                }
                 self.opacity = op;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_opacity = op;
-                    let _ = p.save();
                     self.services
                         .popup
                         .send(PopupCommand::UpdatePreferences(p.clone()));
+                }
+                self._save_timer =
+                    Some(context.set_timeout(Duration::from_millis(300), WinMsg::FlushPrefs));
+            }
+            WinMsg::FlushPrefs => {
+                self._save_timer = None;
+                if let Ok(p) = self.services.prefs.read() {
+                    let _ = p.save();
+                }
+            }
+            WinMsg::LockWindowFrame => {
+                if system::lock_and_center_settings_window() || self.lock_attempts >= 15 {
+                    self._lock_timer = None;
+                } else {
+                    self.lock_attempts += 1;
+                    self._lock_timer = Some(
+                        context.set_timeout(Duration::from_millis(30), WinMsg::LockWindowFrame),
+                    );
                 }
             }
             WinMsg::ClearHistory => {
@@ -349,42 +397,48 @@ impl Component for SettingsWindow {
     }
 
     fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
-        let ico_str = self.services.icon_path.to_string_lossy().into_owned();
+        let m = self.metrics;
         context.window_visuals(
             WindowVisuals::new()
                 .backdrop(SystemBackdrop::Mica)
                 .maximizable(false)
-                .client_size(480.0, 760.0)
-                .icon(ico_str),
+                .client_size(m.client_width, m.client_height)
+                .icon(self.icon_str.as_str()),
         );
+
+        let logo_size = if m.compact { 84.0 } else { 96.0 };
+        let title_size = if m.compact { 36.0 } else { 42.0 };
+        let section_gap = if m.compact { 14.0 } else { 18.0 };
+        let row_pad = if m.compact { 11.0 } else { 12.0 };
+        let slider_pad = if m.compact { 8.0 } else { 9.0 };
 
         // Header matching SettingsWindow.xaml
         let header = StackPanel::new()
-            .spacing(8.0)
+            .spacing(4.0)
             .horizontal_alignment(HorizontalAlignment::Center)
-            .margin(Thickness::new(0.0, 0.0, 0.0, 12.0))
+            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
             .children((
                 Image::new()
                     .source_data(EncodedImage::from_static(APP_LOGO_BYTES))
-                    .width(120.0)
-                    .height(120.0)
-                    .margin(Thickness::new(0.0, -20.0, 0.0, -20.0))
+                    .width(logo_size)
+                    .height(logo_size)
+                    .margin(Thickness::new(0.0, -8.0, 0.0, -10.0))
                     .horizontal_alignment(HorizontalAlignment::Center),
                 StackPanel::new()
-                    .spacing(-4.0)
+                    .spacing(-2.0)
                     .horizontal_alignment(HorizontalAlignment::Center)
                     .children((
                         TextBlock::new()
                             .text("Winmozhi")
                             .font_family("Segoe Script, Brush Script MT, cursive")
-                            .font_size(46.0)
+                            .font_size(title_size)
                             .font_weight(FontWeight::BOLD)
                             .horizontal_alignment(HorizontalAlignment::Center),
                         TextBlock::new()
                             .text("Manglish Keyboard Configuration")
-                            .font_size(14.0)
+                            .font_size(13.0)
                             .opacity(0.72)
-                            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                            .margin(Thickness::new(0.0, 4.0, 0.0, 0.0))
                             .horizontal_alignment(HorizontalAlignment::Center),
                     )),
             ));
@@ -393,8 +447,9 @@ impl Component for SettingsWindow {
         let app_section = section_panel(
             "Application",
             (
-                card_row(
+                card_row_pad(
                     CardPos::Top,
+                    row_pad,
                     "\u{E765}",
                     "Enable Globally",
                     "Turns transliteration on or off.",
@@ -402,8 +457,9 @@ impl Component for SettingsWindow {
                         .is_on(input.hook_enabled)
                         .on_toggled(context.callback(WinMsg::ToggleEnabled)),
                 ),
-                card_row(
+                card_row_pad(
                     CardPos::Bottom,
+                    row_pad,
                     "\u{E7BA}",
                     "Start with Windows",
                     "Launch seamlessly in background on boot.",
@@ -418,8 +474,9 @@ impl Component for SettingsWindow {
         let engine_section = section_panel(
             "Engine & Output",
             (
-                card_row(
+                card_row_pad(
                     CardPos::Top,
+                    row_pad,
                     "\u{E753}",
                     "Enable Online Engine",
                     "Fetch accurate results from Google APIs.",
@@ -427,8 +484,9 @@ impl Component for SettingsWindow {
                         .is_on(self.is_online)
                         .on_toggled(context.callback(WinMsg::ToggleOnline)),
                 ),
-                card_row(
+                card_row_pad(
                     CardPos::Middle,
+                    row_pad,
                     "\u{E8D3}",
                     "FML Font Compatibility",
                     "Output mapped for FML legacy software.",
@@ -436,8 +494,9 @@ impl Component for SettingsWindow {
                         .is_on(self.is_fml)
                         .on_toggled(context.callback(WinMsg::ToggleFml)),
                 ),
-                card_row(
+                card_row_pad(
                     CardPos::Bottom,
+                    row_pad,
                     "\u{E8D3}",
                     "ML Font Compatibility",
                     "Output mapped for ML legacy software.",
@@ -470,8 +529,9 @@ impl Component for SettingsWindow {
         let personalize_section = section_panel(
             "Personalize Popup",
             (
-                card_row(
+                card_row_pad(
                     CardPos::Top,
+                    row_pad,
                     "\u{E790}",
                     "Background Color",
                     "",
@@ -481,8 +541,9 @@ impl Component for SettingsWindow {
                         .vertical_alignment(VerticalAlignment::Center)
                         .children((color_swatch(self.bg_color), bg_picker)),
                 ),
-                card_row(
+                card_row_pad(
                     CardPos::Middle,
+                    row_pad,
                     "\u{E8D3}",
                     "Text Color",
                     "",
@@ -494,7 +555,7 @@ impl Component for SettingsWindow {
                 ),
                 card_row_pad(
                     CardPos::Middle,
-                    10.0,
+                    slider_pad,
                     "\u{E8E9}",
                     "Text Scale",
                     "",
@@ -519,7 +580,7 @@ impl Component for SettingsWindow {
                 ),
                 card_row_pad(
                     CardPos::Bottom,
-                    10.0,
+                    slider_pad,
                     "\u{E7B3}",
                     "Panel Opacity",
                     "",
@@ -565,7 +626,7 @@ impl Component for SettingsWindow {
                 .border_brush(ThemeBrush::CardStroke)
                 .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
                 .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
-                .padding(Thickness::new(16.0, 14.0, 16.0, 14.0))
+                .padding(Thickness::new(16.0, row_pad, 16.0, row_pad))
                 .content(
                     Grid::new()
                         .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
@@ -598,8 +659,9 @@ impl Component for SettingsWindow {
         let help_section = section_panel(
             "Help & About",
             (
-                card_row(
+                card_row_pad(
                     CardPos::Top,
+                    row_pad,
                     "\u{E897}",
                     "How to Use Winmozhi",
                     "View the quick start guide and shortcuts.",
@@ -607,8 +669,9 @@ impl Component for SettingsWindow {
                         .content("View Guide")
                         .on_click(context.message(WinMsg::OpenGuide)),
                 ),
-                card_row(
+                card_row_pad(
                     CardPos::Bottom,
+                    row_pad,
                     "\u{E12B}",
                     "Official Website",
                     "Visit us online for updates and support.",
@@ -628,9 +691,9 @@ impl Component for SettingsWindow {
 
         let scroll = ScrollViewer::new().content(
             StackPanel::new()
-                .width(420.0)
-                .margin(Thickness::new(0.0, 20.0, 0.0, 40.0))
-                .spacing(24.0)
+                .width(m.content_width)
+                .margin(Thickness::new(0.0, 14.0, 0.0, 24.0))
+                .spacing(section_gap)
                 .horizontal_alignment(HorizontalAlignment::Center)
                 .children((
                     header,
@@ -702,16 +765,6 @@ fn section_panel(title: &str, cards: impl IntoViews) -> StackPanel {
             .margin(Thickness::new(2.0, 0.0, 0.0, 4.0)),
         StackPanel::new().spacing(0.0).children(cards),
     ))
-}
-
-fn card_row(
-    pos: CardPos,
-    glyph: &str,
-    title: &str,
-    subtitle: &str,
-    right_control: impl Into<View>,
-) -> Border {
-    card_row_pad(pos, 14.0, glyph, title, subtitle, right_control)
 }
 
 fn card_row_pad(

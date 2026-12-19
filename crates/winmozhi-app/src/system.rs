@@ -1,26 +1,33 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
 use std::panic;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use winmozhi_core::app_data_dir;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
-    WPARAM,
+    POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    INFINITE,
+    CreateEventW, CreateMutexW, GetCurrentProcessId, OpenEventW, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, INFINITE,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW,  DestroyWindow, PostMessageW, RegisterClassExW,
-    HWND_MESSAGE, SW_SHOWNORMAL, WM_APP, WNDCLASSEXW,
+    CreateWindowExW, DestroyWindow, EnumWindows, GetClassNameW, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW,
+    RegisterClassExW, SetWindowLongPtrW, SetWindowPos, GWL_STYLE, HWND_MESSAGE, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, WM_APP, WNDCLASSEXW,
+    WS_MAXIMIZEBOX, WS_THICKFRAME,
 };
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows_registry::CURRENT_USER;
 
 static EMBEDDED_ICON: &[u8] = include_bytes!("../../../assets/WindowIcon.ico");
@@ -234,4 +241,154 @@ pub fn parse_color_hex(hex: &str, fallback: (u8, u8, u8)) -> (u8, u8, u8) {
 
 pub fn color_to_hex(r: u8, g: u8, b: u8) -> String {
     format!("#{r:02X}{g:02X}{b:02X}")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct WindowMetrics {
+    pub client_width: f64,
+    pub client_height: f64,
+    pub content_width: f64,
+    pub compact: bool,
+}
+
+/// Computes DPI-aware client & content dimensions fitted inside the active monitor's
+/// work area (excluding taskbar), adapting cleanly from 768p / 150% DPI laptops up to 4K.
+pub fn compute_settings_window_metrics() -> WindowMetrics {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+
+        let mut dpi_x = 96u32;
+        let mut dpi_y = 96u32;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x.max(96) as f64) / 96.0;
+
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        let (work_w_dip, work_h_dip) = if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+            (
+                (mi.rcWork.right - mi.rcWork.left) as f64 / scale,
+                (mi.rcWork.bottom - mi.rcWork.top) as f64 / scale,
+            )
+        } else {
+            (1280.0, 720.0)
+        };
+
+        let max_client_w = (work_w_dip - 32.0).max(360.0);
+        let client_width = 500.0_f64.min(max_client_w);
+        let content_width = (client_width - 56.0).max(316.0);
+
+        let compact = work_h_dip < 760.0;
+        let ideal_height: f64 = if compact { 700.0 } else { 835.0 };
+        let max_client_h = (work_h_dip - 64.0).max(460.0);
+        let client_height = ideal_height.min(max_client_h);
+
+        WindowMetrics {
+            client_width,
+            client_height,
+            content_width,
+            compact,
+        }
+    }
+}
+
+struct FindSettingsSearch {
+    pid: u32,
+    found: HWND,
+}
+
+unsafe extern "system" fn find_settings_hwnd_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = unsafe { &mut *(lparam.0 as *mut FindSettingsSearch) };
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid != search.pid || !unsafe { IsWindowVisible(hwnd).as_bool() } {
+        return BOOL(1);
+    }
+
+    let mut cls = [0u16; 64];
+    let cls_len = unsafe { GetClassNameW(hwnd, &mut cls) };
+    if cls_len > 0 {
+        let cls_name = String::from_utf16_lossy(&cls[..cls_len as usize]);
+        if cls_name == "WinmozhiPopupClass" || cls_name == "WinmozhiUiBridgeClass" {
+            return BOOL(1);
+        }
+    }
+
+    let mut title = [0u16; 64];
+    let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
+    if title_len > 0 && String::from_utf16_lossy(&title[..title_len as usize]) == "Winmozhi Settings"
+    {
+        search.found = hwnd;
+        return BOOL(0);
+    }
+
+    BOOL(1)
+}
+
+/// Removes the resize border (`WS_THICKFRAME`) and maximize box, then centers the
+/// Settings window inside its monitor's work area. Returns `true` once applied.
+pub fn lock_and_center_settings_window() -> bool {
+    unsafe {
+        let mut search = FindSettingsSearch {
+            pid: GetCurrentProcessId(),
+            found: HWND::default(),
+        };
+        let _ = EnumWindows(
+            Some(find_settings_hwnd_proc),
+            LPARAM(&mut search as *mut _ as isize),
+        );
+
+        let hwnd = search.found;
+        if hwnd.0.is_null() {
+            return false;
+        }
+
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        let fixed_style = style & !((WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) as isize);
+        if fixed_style != style {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, fixed_style);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+
+        let mut wr = RECT::default();
+        if GetWindowRect(hwnd, &mut wr).is_ok() {
+            let outer_w = wr.right - wr.left;
+            let outer_h = wr.bottom - wr.top;
+            let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(hmon, &mut mi).as_bool() {
+                let work_w = mi.rcWork.right - mi.rcWork.left;
+                let work_h = mi.rcWork.bottom - mi.rcWork.top;
+                let x = (mi.rcWork.left + (work_w - outer_w) / 2)
+                    .clamp(mi.rcWork.left, (mi.rcWork.right - outer_w).max(mi.rcWork.left));
+                let y = (mi.rcWork.top + (work_h - outer_h) / 2)
+                    .clamp(mi.rcWork.top, (mi.rcWork.bottom - outer_h).max(mi.rcWork.top));
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    x,
+                    y,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        true
+    }
 }
