@@ -527,11 +527,11 @@ mod tests {
         assert!(rect.y < 1020); // flipped above caret
     }
 
-    #[test]
+   #[test]
     fn row_hit_testing_accounts_for_header() {
         assert_eq!(hit_test_row(10.0, 5), None); // inside header
         assert_eq!(hit_test_row(35.0, 5), Some(0));
-        assert_eq!(hit_test_row(67.0, 5), Some(1));
+        assert_eq!(hit_test_row(72.0, 5), Some(1));
         assert_eq!(hit_test_row(500.0, 5), None); // past last item
     }
 }

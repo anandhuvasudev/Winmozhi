@@ -3,15 +3,16 @@
 mod orchestrator;
 mod system;
 
-slint::include_modules!();
-
 use orchestrator::AppOrchestrator;
-use slint::{CloseRequestResponse, ComponentHandle, Timer, TimerMode};
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::Duration;
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{MouseButton, TrayIconBuilder, TrayIconEvent};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{DefWindowProcW, PostMessageW};
+use windows_reactor::*;
 use winmozhi_core::{
     GoogleOnlineEngine, HybridTransliterationEngine, LocalPreferences, SqliteHistoryDatabase,
     TrieOfflineEngine,
@@ -19,17 +20,826 @@ use winmozhi_core::{
 use winmozhi_hooks::KeyboardHookService;
 use winmozhi_popup::{PopupCommand, PopupController};
 
+static APP_LOGO_BYTES: &[u8] = include_bytes!("../../../assets/AppLogo.png");
+
+thread_local! {
+    static UI_APP_SENDER: RefCell<Option<LocalSender<AppMsg>>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn bridge_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        system::WM_APP_WAKE_SETTINGS => {
+            UI_APP_SENDER.with(|cell| {
+                if let Some(sender) = cell.borrow().as_ref() {
+                    let _ = sender.send(AppMsg::ShowSettings);
+                }
+            });
+            LRESULT(0)
+        }
+        system::WM_APP_HOOK_TOGGLED => {
+            let enabled = wparam.0 != 0;
+            UI_APP_SENDER.with(|cell| {
+                if let Some(sender) = cell.borrow().as_ref() {
+                    let _ = sender.send(AppMsg::HookToggled(enabled));
+                }
+            });
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+struct AppServices {
+    prefs: Arc<RwLock<LocalPreferences>>,
+    history_db: Arc<SqliteHistoryDatabase>,
+    hook: Arc<KeyboardHookService>,
+    popup: Arc<PopupController>,
+    _orchestrator: Arc<AppOrchestrator>,
+    icon_path: PathBuf,
+    bridge_hwnd: Arc<AtomicIsize>,
+}
+
+#[derive(Clone)]
+enum AppMsg {
+    ShowSettings,
+    HookToggled(bool),
+    Quit,
+}
+
+struct WinmozhiApp {
+    services: Arc<AppServices>,
+    _bridge_window: system::UiBridgeWindow,
+    is_enabled: bool,
+}
+
+impl Application for WinmozhiApp {
+    type Input = Arc<AppServices>;
+    type Message = AppMsg;
+
+    fn create(services: &Self::Input, context: &ApplicationContext<Self>) -> Self {
+        let bridge_window = system::UiBridgeWindow::create(bridge_wnd_proc);
+        services
+            .bridge_hwnd
+            .store(bridge_window.hwnd.0 as isize, Ordering::SeqCst);
+
+        UI_APP_SENDER.with(|cell| {
+            *cell.borrow_mut() = Some(context.sender());
+        });
+
+        let is_enabled = services
+            .prefs
+            .read()
+            .map(|p| p.is_hook_enabled)
+            .unwrap_or(true);
+
+        // Show Settings window on launch (matching App.xaml.cs OnLaunched)
+        context.show_window("settings");
+
+        Self {
+            services: Arc::clone(services),
+            _bridge_window: bridge_window,
+            is_enabled,
+        }
+    }
+
+    fn update(&mut self, message: AppMsg, context: &ApplicationContext<Self>) {
+        match message {
+            AppMsg::ShowSettings => context.show_window("settings"),
+            AppMsg::HookToggled(val) => self.is_enabled = val,
+            AppMsg::Quit => {
+                context.exit();
+            }
+        }
+    }
+
+    fn view(&self, _: &Self::Input, context: &ApplicationViewContext<Self>) -> ApplicationView {
+        let tray_menu = Menu::new(
+            [
+                MenuItem::Item {
+                    key: Key::from("open"),
+                    label: "Open Settings".into(),
+                    enabled: true,
+                },
+                MenuItem::Separator {
+                    key: Key::from("sep"),
+                },
+                MenuItem::Item {
+                    key: Key::from("quit"),
+                    label: "Quit Winmozhi".into(),
+                    enabled: true,
+                },
+            ],
+            context.callback(|key: Key| {
+                if key == Key::from("quit") {
+                    AppMsg::Quit
+                } else {
+                    AppMsg::ShowSettings
+                }
+            }),
+        );
+
+        let tray = NotifyIcon::new(&self.services.icon_path)
+            .tooltip("Winmozhi Manglish Keyboard")
+            .on_activate(context.callback(|_: ScreenPoint| AppMsg::ShowSettings))
+            .menu(tray_menu);
+
+        let settings_input = SettingsInput {
+            services: Arc::clone(&self.services),
+            hook_enabled: self.is_enabled,
+        };
+
+        ApplicationView::new()
+            .window::<SettingsWindow>("settings", settings_input)
+            .notify_icon("tray", tray)
+    }
+}
+
+#[derive(Clone)]
+struct SettingsInput {
+    services: Arc<AppServices>,
+    hook_enabled: bool,
+}
+
+impl PartialEq for SettingsInput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.services, &other.services) && self.hook_enabled == other.hook_enabled
+    }
+}
+
+#[derive(Clone)]
+enum WinMsg {
+    ToggleEnabled(bool),
+    ToggleStartup(bool),
+    ToggleOnline(bool),
+    ToggleFml(bool),
+    ToggleMl(bool),
+    BgColorChanged(Color),
+    TxtColorChanged(Color),
+    FontSizeChanged(f64),
+    OpacityChanged(f64),
+    ClearHistory,
+    ClearHistoryBanner,
+    OpenGuide,
+    CloseGuide,
+    OpenWebsite,
+}
+
+struct SettingsWindow {
+    services: Arc<AppServices>,
+    run_at_startup: bool,
+    is_online: bool,
+    is_fml: bool,
+    is_ml: bool,
+    bg_color: Color,
+    txt_color: Color,
+    font_size: u32,
+    opacity: f64,
+    history_status: String,
+    show_guide: bool,
+    _clear_timer: Option<ComponentTimer>,
+}
+
+impl Component for SettingsWindow {
+    type Input = SettingsInput;
+    type Message = WinMsg;
+
+    fn create(input: &Self::Input, _: &ComponentContext<Self>) -> Self {
+        let prefs = input.services.prefs.read().unwrap().clone();
+        let (br, bg, bb) = system::parse_color_hex(&prefs.popup_background_color, (0, 0, 0));
+        let (tr, tg, tb) = system::parse_color_hex(&prefs.popup_text_color, (255, 255, 255));
+        let show_guide = if prefs.is_first_run {
+            if let Ok(mut p) = input.services.prefs.write() {
+                p.is_first_run = false;
+                let _ = p.save();
+            }
+            true
+        } else {
+            false
+        };
+
+        Self {
+            services: Arc::clone(&input.services),
+            run_at_startup: system::is_run_at_startup(),
+            is_online: prefs.is_online_engine_enabled,
+            is_fml: prefs.is_fml_font_mode_enabled,
+            is_ml: prefs.is_ml_font_mode_enabled,
+            bg_color: Color::argb(255, br, bg, bb),
+            txt_color: Color::argb(255, tr, tg, tb),
+            font_size: prefs.popup_font_size,
+            opacity: prefs.popup_opacity,
+            history_status: String::new(),
+            show_guide,
+            _clear_timer: None,
+        }
+    }
+
+    fn update(&mut self, message: WinMsg, context: &ComponentContext<Self>) {
+        match message {
+            WinMsg::ToggleEnabled(val) => {
+                self.services.hook.set_enabled(val);
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.is_hook_enabled = val;
+                    let _ = p.save();
+                }
+                let raw = self.services.bridge_hwnd.load(Ordering::SeqCst);
+                if raw != 0 {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw as *mut _)),
+                            system::WM_APP_HOOK_TOGGLED,
+                            WPARAM(usize::from(val)),
+                            LPARAM(0),
+                        );
+                    }
+                }
+            }
+            WinMsg::ToggleStartup(val) => {
+                self.run_at_startup = val;
+                system::set_run_at_startup(val);
+            }
+            WinMsg::ToggleOnline(val) => {
+                self.is_online = val;
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.is_online_engine_enabled = val;
+                    let _ = p.save();
+                }
+            }
+            WinMsg::ToggleFml(val) => {
+                self.is_fml = val;
+                if val && self.is_ml {
+                    self.is_ml = false;
+                }
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.is_fml_font_mode_enabled = self.is_fml;
+                    p.is_ml_font_mode_enabled = self.is_ml;
+                    let _ = p.save();
+                }
+            }
+            WinMsg::ToggleMl(val) => {
+                self.is_ml = val;
+                if val && self.is_fml {
+                    self.is_fml = false;
+                }
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.is_fml_font_mode_enabled = self.is_fml;
+                    p.is_ml_font_mode_enabled = self.is_ml;
+                    let _ = p.save();
+                }
+            }
+            WinMsg::BgColorChanged(c) => {
+                self.bg_color = Color::argb(255, c.r, c.g, c.b);
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_background_color = system::color_to_hex(c.r, c.g, c.b);
+                    let _ = p.save();
+                    self.services
+                        .popup
+                        .send(PopupCommand::UpdatePreferences(p.clone()));
+                }
+            }
+            WinMsg::TxtColorChanged(c) => {
+                self.txt_color = Color::argb(255, c.r, c.g, c.b);
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_text_color = system::color_to_hex(c.r, c.g, c.b);
+                    let _ = p.save();
+                    self.services
+                        .popup
+                        .send(PopupCommand::UpdatePreferences(p.clone()));
+                }
+            }
+            WinMsg::FontSizeChanged(val) => {
+                let sz = (val.round() as u32).clamp(10, 32);
+                self.font_size = sz;
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_font_size = sz;
+                    let _ = p.save();
+                    self.services
+                        .popup
+                        .send(PopupCommand::UpdatePreferences(p.clone()));
+                }
+            }
+            WinMsg::OpacityChanged(val) => {
+                let op = val.clamp(0.1, 1.0);
+                self.opacity = op;
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_opacity = op;
+                    let _ = p.save();
+                    self.services
+                        .popup
+                        .send(PopupCommand::UpdatePreferences(p.clone()));
+                }
+            }
+            WinMsg::ClearHistory => {
+                let _ = self.services.history_db.clear_history();
+                self.history_status = "History cleared successfully!".to_string();
+                self._clear_timer =
+                    Some(context.set_timeout(Duration::from_secs(3), WinMsg::ClearHistoryBanner));
+            }
+            WinMsg::ClearHistoryBanner => {
+                self.history_status.clear();
+                self._clear_timer = None;
+            }
+            WinMsg::OpenGuide => self.show_guide = true,
+            WinMsg::CloseGuide => self.show_guide = false,
+            WinMsg::OpenWebsite => system::open_url("https://winmozhi.com"),
+        }
+    }
+
+    fn view(&self, input: &Self::Input, context: &mut ViewContext<Self>) -> View {
+        let ico_str = self.services.icon_path.to_string_lossy().into_owned();
+        context.window_visuals(
+            WindowVisuals::new()
+                .backdrop(SystemBackdrop::Mica)
+                .maximizable(false)
+                .client_size(480.0, 760.0)
+                .icon(ico_str),
+        );
+
+        // Header matching SettingsWindow.xaml
+        let header = StackPanel::new()
+            .spacing(8.0)
+            .horizontal_alignment(HorizontalAlignment::Center)
+            .margin(Thickness::new(0.0, 0.0, 0.0, 12.0))
+            .children((
+                Image::new()
+                    .source_data(EncodedImage::from_static(APP_LOGO_BYTES))
+                    .width(120.0)
+                    .height(120.0)
+                    .margin(Thickness::new(0.0, -20.0, 0.0, -20.0))
+                    .horizontal_alignment(HorizontalAlignment::Center),
+                StackPanel::new()
+                    .spacing(-4.0)
+                    .horizontal_alignment(HorizontalAlignment::Center)
+                    .children((
+                        TextBlock::new()
+                            .text("Winmozhi")
+                            .font_family("Segoe Script, Brush Script MT, cursive")
+                            .font_size(46.0)
+                            .font_weight(FontWeight::BOLD)
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                        TextBlock::new()
+                            .text("Manglish Keyboard Configuration")
+                            .font_size(14.0)
+                            .opacity(0.72)
+                            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+                            .horizontal_alignment(HorizontalAlignment::Center),
+                    )),
+            ));
+
+        // 1. Application
+        let app_section = section_panel(
+            "Application",
+            (
+                card_row(
+                    CardPos::Top,
+                    "\u{E765}",
+                    "Enable Globally",
+                    "Turns transliteration on or off.",
+                    ToggleSwitch::new()
+                        .is_on(input.hook_enabled)
+                        .on_toggled(context.callback(WinMsg::ToggleEnabled)),
+                ),
+                card_row(
+                    CardPos::Bottom,
+                    "\u{E7BA}",
+                    "Start with Windows",
+                    "Launch seamlessly in background on boot.",
+                    ToggleSwitch::new()
+                        .is_on(self.run_at_startup)
+                        .on_toggled(context.callback(WinMsg::ToggleStartup)),
+                ),
+            ),
+        );
+
+        // 2. Engine & Output
+        let engine_section = section_panel(
+            "Engine & Output",
+            (
+                card_row(
+                    CardPos::Top,
+                    "\u{E753}",
+                    "Enable Online Engine",
+                    "Fetch accurate results from Google APIs.",
+                    ToggleSwitch::new()
+                        .is_on(self.is_online)
+                        .on_toggled(context.callback(WinMsg::ToggleOnline)),
+                ),
+                card_row(
+                    CardPos::Middle,
+                    "\u{E8D3}",
+                    "FML Font Compatibility",
+                    "Output mapped for FML legacy software.",
+                    ToggleSwitch::new()
+                        .is_on(self.is_fml)
+                        .on_toggled(context.callback(WinMsg::ToggleFml)),
+                ),
+                card_row(
+                    CardPos::Bottom,
+                    "\u{E8D3}",
+                    "ML Font Compatibility",
+                    "Output mapped for ML legacy software.",
+                    ToggleSwitch::new()
+                        .is_on(self.is_ml)
+                        .on_toggled(context.callback(WinMsg::ToggleMl)),
+                ),
+            ),
+        );
+
+        // 3. Personalize Popup
+        let bg_picker = DropDownButton::new()
+            .content("Edit")
+            .flyout_with(Flyout::rich(
+                ColorPicker::new()
+                    .color(self.bg_color)
+                    .is_alpha_enabled(false)
+                    .on_color_changed(context.callback(WinMsg::BgColorChanged)),
+            ));
+
+        let txt_picker = DropDownButton::new()
+            .content("Edit")
+            .flyout_with(Flyout::rich(
+                ColorPicker::new()
+                    .color(self.txt_color)
+                    .is_alpha_enabled(false)
+                    .on_color_changed(context.callback(WinMsg::TxtColorChanged)),
+            ));
+
+        let personalize_section = section_panel(
+            "Personalize Popup",
+            (
+                card_row(
+                    CardPos::Top,
+                    "\u{E790}",
+                    "Background Color",
+                    "",
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((color_swatch(self.bg_color), bg_picker)),
+                ),
+                card_row(
+                    CardPos::Middle,
+                    "\u{E8D3}",
+                    "Text Color",
+                    "",
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(8.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((color_swatch(self.txt_color), txt_picker)),
+                ),
+                card_row_pad(
+                    CardPos::Middle,
+                    10.0,
+                    "\u{E8E9}",
+                    "Text Scale",
+                    "",
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            TextBlock::new()
+                                .text(self.font_size.to_string())
+                                .width(20.0)
+                                .opacity(0.7)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Slider::new()
+                                .minimum(10.0)
+                                .maximum(32.0)
+                                .step_frequency(1.0)
+                                .width(100.0)
+                                .value(self.font_size as f64)
+                                .on_value_changed(context.callback(WinMsg::FontSizeChanged)),
+                        )),
+                ),
+                card_row_pad(
+                    CardPos::Bottom,
+                    10.0,
+                    "\u{E7B3}",
+                    "Panel Opacity",
+                    "",
+                    StackPanel::new()
+                        .orientation(Orientation::Horizontal)
+                        .spacing(12.0)
+                        .vertical_alignment(VerticalAlignment::Center)
+                        .children((
+                            TextBlock::new()
+                                .text(format!("{:.0}%", self.opacity * 100.0))
+                                .width(40.0)
+                                .opacity(0.7)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            Slider::new()
+                                .minimum(0.1)
+                                .maximum(1.0)
+                                .step_frequency(0.05)
+                                .width(100.0)
+                                .value(self.opacity)
+                                .on_value_changed(context.callback(WinMsg::OpacityChanged)),
+                        )),
+                ),
+            ),
+        );
+
+        // 4. Database
+        let status_view: View = if self.history_status.is_empty() {
+            TextBlock::new().text("").font_size(12.0).into()
+        } else {
+            TextBlock::new()
+                .text(&self.history_status)
+                .font_size(12.0)
+                .font_weight(FontWeight::SEMI_BOLD)
+                .foreground(Brush::Solid(Color::argb(255, 16, 185, 129)))
+                .margin(Thickness::new(0.0, 2.0, 0.0, 0.0))
+                .into()
+        };
+
+        let db_section = section_panel(
+            "Database",
+            (Border::new()
+                .background(ThemeBrush::CardBackground)
+                .border_brush(ThemeBrush::CardStroke)
+                .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+                .corner_radius(CornerRadius::new(8.0, 8.0, 8.0, 8.0))
+                .padding(Thickness::new(16.0, 14.0, 16.0, 14.0))
+                .content(
+                    Grid::new()
+                        .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                        .children((
+                            FontIcon::new()
+                                .glyph("\u{E7AC}")
+                                .font_size(18.0)
+                                .opacity(0.7)
+                                .vertical_alignment(VerticalAlignment::Center),
+                            StackPanel::new()
+                                .grid_column(1)
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .margin(Thickness::new(20.0, 0.0, 12.0, 0.0))
+                                .children((
+                                    TextBlock::new()
+                                        .text("Clear Learned Words")
+                                        .font_weight(FontWeight::SEMI_BOLD),
+                                    status_view,
+                                )),
+                            Button::new()
+                                .grid_column(2)
+                                .content("Clear data")
+                                .vertical_alignment(VerticalAlignment::Center)
+                                .on_click(context.message(WinMsg::ClearHistory)),
+                        )),
+                ),),
+        );
+
+        // 5. Help & About
+        let help_section = section_panel(
+            "Help & About",
+            (
+                card_row(
+                    CardPos::Top,
+                    "\u{E897}",
+                    "How to Use Winmozhi",
+                    "View the quick start guide and shortcuts.",
+                    Button::new()
+                        .content("View Guide")
+                        .on_click(context.message(WinMsg::OpenGuide)),
+                ),
+                card_row(
+                    CardPos::Bottom,
+                    "\u{E12B}",
+                    "Official Website",
+                    "Visit us online for updates and support.",
+                    HyperlinkButton::new()
+                        .content("winmozhi.com")
+                        .on_click(context.message(WinMsg::OpenWebsite)),
+                ),
+            ),
+        );
+
+        let footer = TextBlock::new()
+            .text("v1.0.0 • Crafted for Malayalam")
+            .font_size(12.0)
+            .opacity(0.45)
+            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+            .horizontal_alignment(HorizontalAlignment::Center);
+
+        let scroll = ScrollViewer::new().content(
+            StackPanel::new()
+                .width(420.0)
+                .margin(Thickness::new(0.0, 20.0, 0.0, 40.0))
+                .spacing(24.0)
+                .horizontal_alignment(HorizontalAlignment::Center)
+                .children((
+                    header,
+                    app_section,
+                    engine_section,
+                    personalize_section,
+                    db_section,
+                    help_section,
+                    footer,
+                )),
+        );
+
+        // Guide modal
+        let guide_content = StackPanel::new()
+            .spacing(16.0)
+            .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
+            .children((
+                TextBlock::new()
+                    .text("Getting Started")
+                    .font_size(16.0)
+                    .font_weight(FontWeight::SEMI_BOLD),
+                guide_step("1", "Type anywhere in Manglish (e.g., 'njan')."),
+                guide_step("2", "A popup will instantly appear with Malayalam suggestions."),
+                guide_step("3", "Press Space or Enter to insert the highlighted word."),
+                guide_step(
+                    "4",
+                    "Use the Up and Down arrow keys to choose alternative suggestions.",
+                ),
+                Border::new()
+                    .height(1.0)
+                    .background(ThemeBrush::CardStroke)
+                    .margin(Thickness::new(0.0, 4.0, 0.0, 4.0)),
+                TextBlock::new()
+                    .text("Global Shortcut")
+                    .font_size(16.0)
+                    .font_weight(FontWeight::SEMI_BOLD),
+                TextBlock::new()
+                    .text("Press Ctrl + Shift + M at any time to temporarily pause or resume the transliteration engine across your entire system.")
+                    .text_wrapping(TextWrapping::Wrap)
+                    .opacity(0.75),
+            ));
+
+        let dialog = ContentDialog::new()
+            .title("How to use Winmozhi")
+            .close_button_text("Got it")
+            .default_button(ContentDialogButton::Close)
+            .is_open(self.show_guide)
+            .on_closed(context.callback(|_| WinMsg::CloseGuide))
+            .content(guide_content);
+
+        let root = scroll.content_dialog(dialog);
+        context.window_frame("Winmozhi Settings", root)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CardPos {
+    Top,
+    Middle,
+    Bottom,
+}
+
+fn section_panel(title: &str, cards: impl IntoViews) -> StackPanel {
+    StackPanel::new().spacing(4.0).children((
+        TextBlock::new()
+            .text(title)
+            .font_weight(FontWeight::SEMI_BOLD)
+            .opacity(0.7)
+            .margin(Thickness::new(2.0, 0.0, 0.0, 4.0)),
+        StackPanel::new().spacing(0.0).children(cards),
+    ))
+}
+
+fn card_row(
+    pos: CardPos,
+    glyph: &str,
+    title: &str,
+    subtitle: &str,
+    right_control: impl Into<View>,
+) -> Border {
+    card_row_pad(pos, 14.0, glyph, title, subtitle, right_control)
+}
+
+fn card_row_pad(
+    pos: CardPos,
+    v_pad: f64,
+    glyph: &str,
+    title: &str,
+    subtitle: &str,
+    right_control: impl Into<View>,
+) -> Border {
+    let (thickness, radius) = match pos {
+        CardPos::Top => (
+            Thickness::new(1.0, 1.0, 1.0, 1.0),
+            CornerRadius::new(8.0, 8.0, 0.0, 0.0),
+        ),
+        CardPos::Middle => (
+            Thickness::new(1.0, 0.0, 1.0, 1.0),
+            CornerRadius::new(0.0, 0.0, 0.0, 0.0),
+        ),
+        CardPos::Bottom => (
+            Thickness::new(1.0, 0.0, 1.0, 1.0),
+            CornerRadius::new(0.0, 0.0, 8.0, 8.0),
+        ),
+    };
+
+    let text_col: View = if subtitle.is_empty() {
+        StackPanel::new()
+            .grid_column(1)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new(20.0, 0.0, 12.0, 0.0))
+            .children((TextBlock::new().text(title).font_weight(FontWeight::SEMI_BOLD),))
+            .into()
+    } else {
+        StackPanel::new()
+            .grid_column(1)
+            .vertical_alignment(VerticalAlignment::Center)
+            .margin(Thickness::new(20.0, 0.0, 12.0, 0.0))
+            .children((
+                TextBlock::new().text(title).font_weight(FontWeight::SEMI_BOLD),
+                TextBlock::new()
+                    .text(subtitle)
+                    .font_size(12.0)
+                    .opacity(0.7)
+                    .text_wrapping(TextWrapping::Wrap)
+                    .margin(Thickness::new(0.0, 2.0, 0.0, 0.0)),
+            ))
+            .into()
+    };
+
+    let right_view: View = StackPanel::new()
+        .grid_column(2)
+        .vertical_alignment(VerticalAlignment::Center)
+        .children((right_control.into(),))
+        .into();
+
+    Border::new()
+        .background(ThemeBrush::CardBackground)
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(thickness)
+        .corner_radius(radius)
+        .padding(Thickness::new(16.0, v_pad, 16.0, v_pad))
+        .content(
+            Grid::new()
+                .columns([GridLength::Auto, GridLength::STAR, GridLength::Auto])
+                .children((
+                    FontIcon::new()
+                        .glyph(glyph)
+                        .font_size(18.0)
+                        .opacity(0.7)
+                        .vertical_alignment(VerticalAlignment::Center),
+                    text_col,
+                    right_view,
+                )),
+        )
+}
+
+fn color_swatch(color: Color) -> Border {
+    Border::new()
+        .width(24.0)
+        .height(24.0)
+        .corner_radius(CornerRadius::new(12.0, 12.0, 12.0, 12.0))
+        .background(Brush::Solid(color))
+        .border_brush(ThemeBrush::CardStroke)
+        .border_thickness(Thickness::new(1.0, 1.0, 1.0, 1.0))
+}
+
+fn guide_step(num: &str, desc: &str) -> Grid {
+    Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR])
+        .children((
+            Border::new()
+                .width(24.0)
+                .height(24.0)
+                .corner_radius(CornerRadius::new(12.0, 12.0, 12.0, 12.0))
+                .background(ThemeBrush::Accent)
+                .content(
+                    TextBlock::new()
+                        .text(num)
+                        .foreground(ThemeBrush::AccentText)
+                        .font_size(12.0)
+                        .font_weight(FontWeight::BOLD)
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                ),
+            TextBlock::new()
+                .grid_column(1)
+                .text(desc)
+                .text_wrapping(TextWrapping::Wrap)
+                .vertical_alignment(VerticalAlignment::Center)
+                .margin(Thickness::new(16.0, 0.0, 0.0, 0.0))
+                .opacity(0.75),
+        ))
+}
+
 fn main() {
     system::install_panic_hook();
 
-    let _ = slint::BackendSelector::new()
-        .backend_name("winit".into())
-        .require_d3d()
-        .select();
+    let bridge_hwnd = Arc::new(AtomicIsize::new(0));
+    let Some(instance_guard) =
+        system::SingleInstanceGuard::acquire_or_wake_existing(Arc::clone(&bridge_hwnd))
+    else {
+        return;
+    };
 
-    // Load preferences & initialize backend services
     let initial_prefs = LocalPreferences::load();
     let prefs = Arc::new(RwLock::new(initial_prefs.clone()));
+    let icon_path = system::ensure_icon_file();
 
     let history_db = Arc::new(
         SqliteHistoryDatabase::open_default().expect("Failed to open Winmozhi history database"),
@@ -42,337 +852,49 @@ fn main() {
         Arc::clone(&history_db),
     ));
 
-    // Background-load top 2,000 starter words from embedded OfflineCorpus.db
     let offline_bg = Arc::clone(&offline_engine);
     thread::spawn(move || {
         offline_bg.load_starter_dictionary();
     });
 
-    // Build Slint Settings UI
-    let ui = SettingsWindow::new().expect("Failed to initialize Slint Settings window");
-    let ui_weak_wake = ui.as_weak();
-
-    // Single-instance check (if already running, wakes existing instance & exits)
-    let Some(_instance_guard) = system::SingleInstanceGuard::acquire_or_wake_existing(move || {
-        let weak = ui_weak_wake.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(win) = weak.upgrade() {
-                let _ = win.show();
-                win.set_dark_mode(system::is_system_dark_mode());
-                let mica = system::bring_slint_window_to_front(win.window());
-                win.set_mica_supported(mica);
-            }
-        });
-    }) else {
-        return;
-    };
-
-    // Start Popup Window + Low-Level Keyboard Hook + Orchestrator
     let popup = Arc::new(PopupController::start(initial_prefs.clone()));
     let mut raw_hook = KeyboardHookService::new(initial_prefs.is_hook_enabled);
     raw_hook.start_hook();
     let hook = Arc::new(raw_hook);
 
-    let ui_weak_hook = ui.as_weak();
-    let _orchestrator = AppOrchestrator::start(
+    let bridge_for_hook = Arc::clone(&bridge_hwnd);
+    let orchestrator = AppOrchestrator::start(
         hybrid_engine,
         Arc::clone(&history_db),
         Arc::clone(&hook),
         Arc::clone(&popup),
         Arc::clone(&prefs),
         move |enabled| {
-            let weak = ui_weak_hook.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(win) = weak.upgrade() {
-                    win.set_is_enabled(enabled);
+            let raw = bridge_for_hook.load(Ordering::SeqCst);
+            if raw != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as *mut _)),
+                        system::WM_APP_HOOK_TOGGLED,
+                        WPARAM(usize::from(enabled)),
+                        LPARAM(0),
+                    );
                 }
-            });
+            }
         },
     );
 
-    // Populate initial UI state
-    ui.set_dark_mode(system::is_system_dark_mode());
-    ui.set_is_enabled(initial_prefs.is_hook_enabled);
-    ui.set_run_at_startup(system::is_run_at_startup());
-    ui.set_is_online_enabled(initial_prefs.is_online_engine_enabled);
-    ui.set_is_fml_enabled(initial_prefs.is_fml_font_mode_enabled);
-    ui.set_is_ml_enabled(initial_prefs.is_ml_font_mode_enabled);
-
-    let (bg_r, bg_g, bg_b) = system::parse_rgb(&initial_prefs.popup_background_color, (0, 0, 0));
-    ui.set_bg_r(bg_r);
-    ui.set_bg_g(bg_g);
-    ui.set_bg_b(bg_b);
-
-    let (txt_r, txt_g, txt_b) = system::parse_rgb(&initial_prefs.popup_text_color, (255, 255, 255));
-    ui.set_txt_r(txt_r);
-    ui.set_txt_g(txt_g);
-    ui.set_txt_b(txt_b);
-
-    ui.set_popup_font_size(initial_prefs.popup_font_size as i32);
-    ui.set_popup_opacity_pct((initial_prefs.popup_opacity * 100.0).round() as i32);
-
-    // Wire UI callbacks
-    {
-        let weak = ui.as_weak();
-        ui.on_drag_window_requested(move || {
-            if let Some(w) = weak.upgrade() {
-                system::drag_window(w.window());
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_minimize_requested(move || {
-            if let Some(w) = weak.upgrade() {
-                system::minimize_window(w.window());
-            }
-        });
-    }
-    {
-        let weak = ui.as_weak();
-        ui.on_close_requested_by_button(move || {
-            if let Some(w) = weak.upgrade() {
-                system::hide_window(w.window());
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let hook = Arc::clone(&hook);
-        ui.on_toggle_enabled(move |val| {
-            hook.set_enabled(val);
-            if let Ok(mut p) = prefs.write() {
-                p.is_hook_enabled = val;
-                let _ = p.save();
-            }
-        });
-    }
-
-    ui.on_toggle_startup(|val| {
-        system::set_run_at_startup(val);
+    let services = Arc::new(AppServices {
+        prefs,
+        history_db,
+        hook,
+        popup,
+        _orchestrator: orchestrator,
+        icon_path,
+        bridge_hwnd,
     });
 
-    {
-        let prefs = Arc::clone(&prefs);
-        ui.on_toggle_online(move |val| {
-            if let Ok(mut p) = prefs.write() {
-                p.is_online_engine_enabled = val;
-                let _ = p.save();
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let weak = ui.as_weak();
-        ui.on_toggle_fml(move |val| {
-            if let Ok(mut p) = prefs.write() {
-                p.is_fml_font_mode_enabled = val;
-                if val && p.is_ml_font_mode_enabled {
-                    p.is_ml_font_mode_enabled = false;
-                    if let Some(w) = weak.upgrade() {
-                        w.set_is_ml_enabled(false);
-                    }
-                }
-                let _ = p.save();
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let weak = ui.as_weak();
-        ui.on_toggle_ml(move |val| {
-            if let Ok(mut p) = prefs.write() {
-                p.is_ml_font_mode_enabled = val;
-                if val && p.is_fml_font_mode_enabled {
-                    p.is_fml_font_mode_enabled = false;
-                    if let Some(w) = weak.upgrade() {
-                        w.set_is_fml_enabled(false);
-                    }
-                }
-                let _ = p.save();
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        ui.on_open_color_picker(move |which| {
-            if let Some(w) = weak.upgrade() {
-                let (r, g, b) = if which == 1 {
-                    (w.get_bg_r(), w.get_bg_g(), w.get_bg_b())
-                } else {
-                    (w.get_txt_r(), w.get_txt_g(), w.get_txt_b())
-                };
-                let (h, s, v) = system::rgb_to_hsv(r, g, b);
-                let (hr, hg, hb) = system::hsv_to_rgb(h, 1.0, 1.0);
-                w.set_picker_h(h);
-                w.set_picker_s(s);
-                w.set_picker_v(v);
-                w.set_picker_hue_color(slint::Color::from_rgb_u8(hr as u8, hg as u8, hb as u8));
-                w.set_active_picker(which);
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let popup = Arc::clone(&popup);
-        let weak = ui.as_weak();
-        ui.on_picker_hsv_changed(move |which, h, s, v| {
-            let (r, g, b) = system::hsv_to_rgb(h, s, v);
-            let (hr, hg, hb) = system::hsv_to_rgb(h, 1.0, 1.0);
-            if let Some(w) = weak.upgrade() {
-                w.set_picker_hue_color(slint::Color::from_rgb_u8(hr as u8, hg as u8, hb as u8));
-                if which == 1 {
-                    w.set_bg_r(r);
-                    w.set_bg_g(g);
-                    w.set_bg_b(b);
-                } else {
-                    w.set_txt_r(r);
-                    w.set_txt_g(g);
-                    w.set_txt_b(b);
-                }
-            }
-            if let Ok(mut p) = prefs.write() {
-                let hex = system::rgb_to_hex(r, g, b);
-                if which == 1 {
-                    p.popup_background_color = hex;
-                } else {
-                    p.popup_text_color = hex;
-                }
-                let _ = p.save();
-                popup.send(PopupCommand::UpdatePreferences(p.clone()));
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let popup = Arc::clone(&popup);
-        ui.on_font_size_changed(move |size| {
-            if let Ok(mut p) = prefs.write() {
-                p.popup_font_size = (size as u32).clamp(10, 32);
-                let _ = p.save();
-                popup.send(PopupCommand::UpdatePreferences(p.clone()));
-            }
-        });
-    }
-
-    {
-        let prefs = Arc::clone(&prefs);
-        let popup = Arc::clone(&popup);
-        ui.on_opacity_changed(move |pct| {
-            if let Ok(mut p) = prefs.write() {
-                p.popup_opacity = (pct as f64 / 100.0).clamp(0.1, 1.0);
-                let _ = p.save();
-                popup.send(PopupCommand::UpdatePreferences(p.clone()));
-            }
-        });
-    }
-
-    {
-        let db = Arc::clone(&history_db);
-        let weak = ui.as_weak();
-        let clear_timer = RcTimer::default();
-        ui.on_clear_history_clicked(move || {
-            let _ = db.clear_history();
-            if let Some(w) = weak.upgrade() {
-                w.set_history_status("History cleared successfully!".into());
-                let w_timer = weak.clone();
-                clear_timer.start_once(Duration::from_secs(3), move || {
-                    if let Some(win) = w_timer.upgrade() {
-                        win.set_history_status("".into());
-                    }
-                });
-            }
-        });
-    }
-
-    ui.on_open_website_clicked(|| {
-        system::open_url("https://winmozhi.com");
-    });
-
-    // Hide Settings window to tray instead of exiting
-    ui.window().on_close_requested(|| CloseRequestResponse::HideWindow);
-
-    // Setup System Tray Icon + Menu
-    let tray_menu = Menu::new();
-    let item_open = MenuItem::new("Open Settings", true, None);
-    let item_quit = MenuItem::new("Quit Winmozhi", true, None);
-    let _ = tray_menu.append(&item_open);
-    let _ = tray_menu.append(&PredefinedMenuItem::separator());
-    let _ = tray_menu.append(&item_quit);
-
-    let _tray_icon = TrayIconBuilder::new()
-        .with_menu(Box::new(tray_menu))
-        .with_tooltip("Winmozhi Manglish Keyboard")
-        .with_icon(system::load_tray_icon())
-        .build()
-        .expect("Failed to create tray icon");
-
-    let ui_weak_tray = ui.as_weak();
-    TrayIconEvent::set_event_handler(Some(move |event| {
-        if let TrayIconEvent::DoubleClick {
-            button: MouseButton::Left,
-            ..
-        } = event
-        {
-            let weak = ui_weak_tray.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(win) = weak.upgrade() {
-                    let _ = win.show();
-                    win.set_dark_mode(system::is_system_dark_mode());
-                    let mica = system::bring_slint_window_to_front(win.window());
-                    win.set_mica_supported(mica);
-                }
-            });
-        }
-    }));
-
-    let open_id = item_open.id().clone();
-    let quit_id = item_quit.id().clone();
-    let ui_weak_menu = ui.as_weak();
-    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
-        if event.id == open_id {
-            let weak = ui_weak_menu.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(win) = weak.upgrade() {
-                    let _ = win.show();
-                    win.set_dark_mode(system::is_system_dark_mode());
-                    let mica = system::bring_slint_window_to_front(win.window());
-                    win.set_mica_supported(mica);
-                }
-            });
-        } else if event.id == quit_id {
-            let _ = slint::invoke_from_event_loop(|| {
-                let _ = slint::quit_event_loop();
-            });
-        }
-    })));
-
-    // Show Settings on launch + auto-open tutorial on first run
-    let _ = ui.show();
-    let mica = system::bring_slint_window_to_front(ui.window());
-    ui.set_mica_supported(mica);
-    if initial_prefs.is_first_run {
-        if let Ok(mut p) = prefs.write() {
-            p.is_first_run = false;
-            let _ = p.save();
-        }
-        ui.set_show_guide(true);
-    }
-
-    slint::run_event_loop_until_quit().expect("Event loop failed");
-}
-
-#[derive(Default)]
-struct RcTimer(std::rc::Rc<Timer>);
-
-impl RcTimer {
-    fn start_once(&self, duration: Duration, f: impl FnMut() + 'static) {
-        self.0.start(TimerMode::SingleShot, duration, f);
-    }
+    // Keep instance_guard alive for the full lifetime of main()
+    let _keep_guard = instance_guard;
+    let _ = App::run_application::<WinmozhiApp>(services);
 }
