@@ -1,0 +1,214 @@
+name: Build Winmozhi Rust Installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_release_draft:
+        description: 'Create a draft GitHub Release after both builds pass'
+        type: boolean
+        default: false
+      store_version:
+        description: 'Optional Store version (e.g. 2.0.0.0); blank skips MSIX packaging'
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winmozhi-installers-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: win-x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            machine: '8664'
+            inno_arch: 'x64compatible and not arm64'
+          - arch: win-arm64
+            target: aarch64-pc-windows-msvc
+            runner: windows-11-arm
+            machine: 'AA64'
+            inno_arch: 'arm64'
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      EXPECTED_MACHINE: ${{ matrix.machine }}
+      WINMOZHI_ARCH: ${{ matrix.arch }}
+      INNO_ARCH: ${{ matrix.inno_arch }}
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          lfs: true
+
+      - name: Set up native Rust toolchain
+        run: |
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'winmozhi-target')" >> $env:GITHUB_ENV
+          rustup toolchain install "stable-$env:RUST_TARGET" --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed' }
+          rustup default "stable-$env:RUST_TARGET"
+          if ($LASTEXITCODE -ne 0) { throw 'Rust default failed' }
+          rustup target add $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Rust target installation failed' }
+          $rustInfo = rustc -Vv
+          if ($LASTEXITCODE -ne 0 -or $rustInfo -notcontains "host: $env:RUST_TARGET") { throw 'Native Rust toolchain unavailable or overridden' }
+          $rustInfo
+          if (-not (Test-Path Cargo.lock)) { throw 'Commit Cargo.lock before building releases' }
+
+      - name: Test native Rust workspace
+        run: |
+          cargo test --locked --release --workspace --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Native Rust tests failed' }
+
+      - name: Build native release executable and Windows App runtime
+        run: |
+          cargo build --locked --release -p winmozhi-app --target $env:RUST_TARGET
+          if ($LASTEXITCODE -ne 0) { throw 'Release build failed' }
+
+      - name: Stage and verify runtime distribution
+        run: |
+          .\release\stage-runtime.ps1 -Target $env:RUST_TARGET -Architecture $env:WINMOZHI_ARCH -ExpectedMachine ([Convert]::ToUInt16($env:EXPECTED_MACHINE, 16))
+
+      - name: Compile Inno Setup installer
+        run: |
+          $iscc = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'),
+            (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'Inno Setup 6.3+ is required on the runner' }
+          $version = (Get-Content "dist/$env:WINMOZHI_ARCH/version.txt" -Raw).Trim()
+          $payload = (Resolve-Path "dist/$env:WINMOZHI_ARCH/payload").Path
+          $icon = (Resolve-Path 'assets/WindowIcon.ico').Path
+          $output = (Resolve-Path "dist/$env:WINMOZHI_ARCH").Path
+          & $iscc "/DAppVersionValue=$version" "/DArchitecture=$env:INNO_ARCH" "/DArchLabel=$env:WINMOZHI_ARCH" "/DPayloadPath=$payload" "/DIconPath=$icon" "/DOutputPath=$output" "release/Winmozhi.iss"
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+
+      - name: Archive portable runtime and calculate hashes
+        run: |
+          $dir = "dist/$env:WINMOZHI_ARCH"
+          $installer = "$dir/WinMozhi_Installer_$env:WINMOZHI_ARCH.exe"
+          if (-not (Test-Path $installer -PathType Leaf)) { throw 'Expected installer not found' }
+          # Distinct from the retired .NET auto-updater contract.
+          $portable = "$dir/Winmozhi-Portable-$env:WINMOZHI_ARCH.zip"
+          Compress-Archive -Path "$dir/payload/*" -DestinationPath $portable -CompressionLevel Optimal
+          $hashes = foreach ($file in @($installer, $portable)) {
+            $h = Get-FileHash $file -Algorithm SHA256
+            "$($h.Hash.ToLowerInvariant())  $([IO.Path]::GetFileName($file))"
+          }
+          $hashes | Set-Content "$dir/SHA256-$env:WINMOZHI_ARCH.txt" -Encoding ascii
+
+      - name: Upload website artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winmozhi-Builds-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            dist/${{ matrix.arch }}/WinMozhi_Installer_${{ matrix.arch }}.exe
+            dist/${{ matrix.arch }}/Winmozhi-Portable-${{ matrix.arch }}.zip
+            dist/${{ matrix.arch }}/SHA256-${{ matrix.arch }}.txt
+            dist/${{ matrix.arch }}/version.txt
+
+      - name: Package optional Microsoft Store MSIX
+        if: ${{ inputs.store_version != '' }}
+        env:
+          STORE_VERSION: ${{ inputs.store_version }}
+        run: |
+          .\release\pack-store.ps1 -Architecture $env:WINMOZHI_ARCH -Version $env:STORE_VERSION
+
+      - name: Upload Store package for certification
+        if: ${{ inputs.store_version != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: Winmozhi-MSIX-${{ matrix.arch }}
+          if-no-files-found: error
+          retention-days: 14
+          path: dist/${{ matrix.arch }}/Winmozhi-Store-${{ matrix.arch }}.msix
+
+  store-bundle:
+    name: Combine native MSIX packages
+    if: ${{ inputs.store_version != '' }}
+    needs: build
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: Winmozhi-MSIX-*
+          path: msix-packages
+          merge-multiple: true
+      - name: Create unsigned MSIX bundle for Partner Center
+        shell: pwsh
+        run: |
+          .\release\pack-store.ps1 -BundleDirectory msix-packages
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Winmozhi-Store-Bundle
+          if-no-files-found: error
+          path: Winmozhi-Store.msixbundle
+
+  release:
+    name: Create reviewable release draft
+    if: ${{ always() && !cancelled() && inputs.create_release_draft && needs.build.result == 'success' && (needs['store-bundle'].result == 'success' || needs['store-bundle'].result == 'skipped') }}
+    needs: [build, store-bundle]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout exact build revision
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download installers
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Winmozhi-Builds-*
+          path: artifacts
+
+      - name: Validate both architectures and make draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          x64=artifacts/Winmozhi-Builds-win-x64
+          arm64=artifacts/Winmozhi-Builds-win-arm64
+          version=$(tr -d '\r\n' < "$x64/version.txt")
+          test "$version" = "$(tr -d '\r\n' < "$arm64/version.txt")"
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          (cd "$x64" && sha256sum -c SHA256-win-x64.txt)
+          (cd "$arm64" && sha256sum -c SHA256-win-arm64.txt)
+          tag="v$version"
+          # Never silently replace a published or pre-existing tagged release.
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists. Bump the Cargo workspace version before releasing."
+            exit 1
+          fi
+          existing_tags=$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          if [[ -n "$existing_tags" ]]; then
+            echo "Tag $tag already exists. Review it before releasing."
+            exit 1
+          fi
+          gh release create "$tag" --target "$GITHUB_SHA" --title "Winmozhi v$version" \
+            --draft --generate-notes \
+            "$x64/WinMozhi_Installer_win-x64.exe" "$arm64/WinMozhi_Installer_win-arm64.exe" \
+            "$x64/Winmozhi-Portable-win-x64.zip" "$arm64/Winmozhi-Portable-win-arm64.zip" \
+            "$x64/SHA256-win-x64.txt" "$arm64/SHA256-win-arm64.txt"

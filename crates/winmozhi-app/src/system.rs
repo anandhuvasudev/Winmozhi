@@ -2,9 +2,10 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::panic;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Arc;
-use std::thread;
+use std::thread::{self, JoinHandle};
+use std::time::{SystemTime, UNIX_EPOCH};
 use winmozhi_core::app_data_dir;
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
@@ -40,13 +41,38 @@ pub const SETTINGS_WINDOW_TITLE: &str = "\u{200B}";
 pub const WM_APP_WAKE_SETTINGS: u32 = WM_APP + 10;
 pub const WM_APP_HOOK_TOGGLED: u32 = WM_APP + 11;
 
+// Bounded local diagnostics, never uploaded. No typing content or periodic sampling.
+pub fn lifecycle_log(message: std::fmt::Arguments<'_>) {
+    let log_dir = app_data_dir().join("Logs");
+    let _ = fs::create_dir_all(&log_dir);
+    let log_file = log_dir.join("lifecycle.log");
+    if fs::metadata(&log_file).is_ok_and(|m| m.len() > 128 * 1024) {
+        let _ = fs::rename(&log_file, log_dir.join("lifecycle.previous.log"));
+        // Windows rename may refuse to overwrite a previous file.
+        if fs::metadata(&log_file).is_ok_and(|m| m.len() > 128 * 1024) {
+            let _ = fs::remove_file(&log_file);
+        }
+    }
+    if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let _ = writeln!(f, "{now} pid={} {message}", std::process::id());
+    }
+}
+
 pub fn install_panic_hook() {
     panic::set_hook(Box::new(|info| {
         let log_dir = app_data_dir().join("Logs");
         let _ = fs::create_dir_all(&log_dir);
         let log_file = log_dir.join("crash.log");
+        if fs::metadata(&log_file).is_ok_and(|m| m.len() > 128 * 1024) {
+            let _ = fs::remove_file(&log_file);
+        }
+        // Location and thread name only: do not log a panic payload that might
+        // contain a word being typed or other private data.
         if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_file) {
-            let _ = writeln!(f, "PANIC: {info}");
+            let thread = thread::current();
+            let _ = writeln!(f, "PANIC pid={} thread={:?} location={:?}",
+                std::process::id(), thread.name(), info.location());
         }
     }));
 }
@@ -67,6 +93,8 @@ pub fn ensure_icon_file() -> PathBuf {
 pub struct SingleInstanceGuard {
     mutex: HANDLE,
     wakeup_event: HANDLE,
+    stop: Arc<AtomicBool>,
+    waiter: Option<JoinHandle<()>>,
 }
 
 impl SingleInstanceGuard {
@@ -95,17 +123,21 @@ impl SingleInstanceGuard {
                 return Some(Self {
                     mutex,
                     wakeup_event: HANDLE::default(),
+                    stop: Arc::new(AtomicBool::new(false)),
+                    waiter: None,
                 });
             };
 
             let raw_ev = wakeup_event.0 as usize;
-            thread::Builder::new()
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_thread = Arc::clone(&stop);
+            let waiter = thread::Builder::new()
                 .name("winmozhi-wakeup".to_string())
                 .spawn(move || {
                     let handle = HANDLE(raw_ev as *mut _);
                     loop {
                         let res = WaitForSingleObject(handle, INFINITE);
-                        if res.0 != 0 {
+                        if res.0 != 0 || stop_thread.load(Ordering::Acquire) {
                             break;
                         }
                         let raw_hwnd = msg_hwnd.load(Ordering::SeqCst);
@@ -124,6 +156,8 @@ impl SingleInstanceGuard {
             Some(Self {
                 mutex,
                 wakeup_event,
+                stop,
+                waiter,
             })
         }
     }
@@ -133,6 +167,10 @@ impl Drop for SingleInstanceGuard {
     fn drop(&mut self) {
         unsafe {
             if !self.wakeup_event.0.is_null() {
+                // Closing a handle while another thread is waiting on it is undefined.
+                self.stop.store(true, Ordering::Release);
+                let _ = SetEvent(self.wakeup_event);
+                if let Some(waiter) = self.waiter.take() { let _ = waiter.join(); }
                 let _ = CloseHandle(self.wakeup_event);
             }
             if !self.mutex.0.is_null() {
@@ -206,7 +244,7 @@ pub fn set_run_at_startup(enable: bool) {
     };
     if enable {
         if let Ok(exe) = std::env::current_exe() {
-            let cmd = format!("\"{}\"", exe.display());
+            let cmd = format!("\"{}\" --background", exe.display());
             let _ = key.set_string(STARTUP_VALUE_NAME, cmd);
         }
     } else {

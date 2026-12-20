@@ -866,8 +866,6 @@ name = "winmozhi-app"
 version = "2.0.0"
 dependencies = [
  "crossbeam-channel",
- "serde_json",
- "ureq",
  "windows",
  "windows-reactor",
  "windows-reactor-setup",
@@ -881,9 +879,7 @@ dependencies = [
 name = "winmozhi-core"
 version = "2.0.0"
 dependencies = [
- "arc-swap",
  "fst",
- "getrandom 0.4.4",
  "postcard",
  "redb",
  "serde",
@@ -907,6 +903,7 @@ version = "2.0.0"
 dependencies = [
  "crossbeam-channel",
  "windows",
+ "windows-registry",
  "winmozhi-core",
  "winmozhi-hooks",
 ]

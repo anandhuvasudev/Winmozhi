@@ -4,9 +4,11 @@ pub mod renderer;
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use layout::{compute_clamped_popup_rect, logical_popup_height_for_font, MonitorBounds};
 use renderer::PopupRenderer;
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 use winmozhi_core::LocalPreferences;
 use winmozhi_hooks::{get_caret_position, get_cursor_position};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -25,18 +27,23 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    GetWindowLongPtrW, PostMessageW, PostQuitMessage, RegisterClassExW,
+    GetWindowLongPtrW, KillTimer, PostMessageW, PostQuitMessage, RegisterClassExW, SetTimer,
     SetLayeredWindowAttributes, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
     CW_USEDEFAULT, GWLP_USERDATA, GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE, WM_APP, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WNDCLASSEXW,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_QUIT, WM_SETTINGCHANGE, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{s, w};
 
 const WM_APP_SYNC: u32 = WM_APP + 1;
+const WM_APP_STOP: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const MA_NOACTIVATE: isize = 3;
+// Keep resources warm during normal typing and short pauses.
+const IDLE_RELEASE_TIMER: usize = 1;
+const IDLE_RELEASE_MS: u32 = 60_000;
+
 
 #[repr(C)]
 struct AccentPolicy {
@@ -56,6 +63,8 @@ struct WindowCompositionAttribData {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PopupCommand {
     Show {
+        epoch: u64,
+        generation: u64,
         manglish: String,
         suggestions: Vec<String>,
         selected_index: usize,
@@ -66,7 +75,7 @@ pub enum PopupCommand {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupEvent {
-    ItemClicked(usize),
+    ItemClicked { index: usize, word: String, epoch: u64, generation: u64 },
 }
 
 pub struct PopupController {
@@ -111,6 +120,10 @@ impl PopupController {
         }
     }
 
+    pub fn window_handle(&self) -> usize {
+        self.hwnd.load(Ordering::Acquire) as usize
+    }
+
     pub fn event_receiver(&self) -> &Receiver<PopupEvent> {
         &self.event_rx
     }
@@ -119,7 +132,7 @@ impl PopupController {
         let raw = self.hwnd.swap(0, Ordering::SeqCst);
         if raw != 0 {
             unsafe {
-                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_QUIT, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_APP_STOP, WPARAM(0), LPARAM(0));
             }
         }
         if let Some(h) = self.thread_handle.take() {
@@ -139,7 +152,12 @@ struct WindowState {
     cmd_rx: Receiver<PopupCommand>,
     event_tx: Sender<PopupEvent>,
     renderer: PopupRenderer,
+    prefs: LocalPreferences,
+    dark_theme: bool,
     supports_acrylic: bool,
+    backdrop_initialized: bool,
+    epoch: u64,
+    generation: u64,
     manglish: String,
     suggestions: Vec<String>,
     selected_index: usize,
@@ -151,6 +169,16 @@ struct WindowState {
     scale_factor: f64,
     work_area: MonitorBounds,
     tracking_mouse: bool,
+    hidden_since: Option<Instant>,
+}
+
+/// Read the Windows app theme, rather than the taskbar/system theme.
+pub fn system_uses_dark_theme() -> bool {
+    windows_registry::CURRENT_USER
+        .open(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+        .and_then(|key| key.get_u32("AppsUseLightTheme"))
+        .map(|light| light == 0)
+        .unwrap_or(false)
 }
 
 fn apply_backdrop_theme(hwnd: HWND, bg_hex: &str) {
@@ -244,41 +272,22 @@ fn run_popup_window_loop(
         )
         .expect("Failed to create popup HWND");
 
-        let round = DWMWCP_ROUND.0;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &round as *const _ as *const _,
-            std::mem::size_of::<i32>() as u32,
-        );
+        let dark_theme = system_uses_dark_theme();
+        let effective_prefs = initial_prefs.resolved_popup_colors(dark_theme);
+        let renderer = PopupRenderer::new(false, effective_prefs)
+            .expect("Failed to construct popup renderer");
 
-        let margins = MARGINS {
-            cxLeftWidth: -1,
-            cxRightWidth: -1,
-            cyTopHeight: -1,
-            cyBottomHeight: -1,
-        };
-        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
-
-        apply_backdrop_theme(hwnd, &initial_prefs.popup_background_color);
-        let supports_acrylic = apply_acrylic_backdrop(hwnd, &initial_prefs);
-
-        if !supports_acrylic {
-            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-            let alpha = (initial_prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), alpha, LWA_ALPHA);
-        }
-
-        let renderer = PopupRenderer::new(supports_acrylic, initial_prefs)
-            .expect("Failed to initialize Direct2D/DirectWrite");
-
-        let state = Box::new(WindowState {
+        let state = Box::new(RefCell::new(WindowState {
             hwnd,
             cmd_rx,
             event_tx,
             renderer,
-            supports_acrylic,
+            prefs: initial_prefs,
+            dark_theme,
+            supports_acrylic: false,
+            backdrop_initialized: false,
+            epoch: 0,
+            generation: 0,
             manglish: String::new(),
             suggestions: Vec::new(),
             selected_index: 0,
@@ -295,7 +304,8 @@ fn run_popup_window_loop(
                 bottom: 1080,
             },
             tracking_mouse: false,
-        });
+            hidden_since: None,
+        }));
 
         let state_ptr = Box::into_raw(state);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
@@ -304,7 +314,7 @@ fn run_popup_window_loop(
         let _ = ready_tx.send(());
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             if msg.message == WM_QUIT {
                 break;
             }
@@ -312,6 +322,8 @@ fn run_popup_window_loop(
             DispatchMessageW(&msg);
         }
 
+        hwnd_slot.store(0, Ordering::Release);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         let _ = DestroyWindow(hwnd);
         let _ = Box::from_raw(state_ptr);
     }
@@ -323,16 +335,36 @@ unsafe extern "system" fn popup_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState };
+    if msg == WM_APP_STOP || msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        return LRESULT(0);
+    }
+    if msg == WM_MOUSEACTIVATE { return LRESULT(MA_NOACTIVATE); }
+    if msg == WM_ERASEBKGND { return LRESULT(1); }
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<WindowState> };
     if ptr.is_null() {
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
-    let state = unsafe { &mut *ptr };
+    // SetWindowPos/DWM/ShowWindow can synchronously re-enter this WndProc.
+    // Do not construct a second mutable reference to the same state.
+    let Ok(mut borrow) = (unsafe { &*ptr }).try_borrow_mut() else {
+        // A nested sync must be delivered again after the outer operation.
+        if msg == WM_APP_SYNC || msg == WM_SETTINGCHANGE || msg == WM_THEMECHANGED || msg == WM_TIMER {
+            unsafe { let _ = PostMessageW(Some(hwnd), msg, wparam, lparam); }
+            return LRESULT(0);
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    };
+    let state = &mut *borrow;
 
     match msg {
         WM_APP_SYNC => {
             process_pending_commands(state);
             LRESULT(0)
+        }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            refresh_theme(state);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE),
@@ -340,13 +372,15 @@ unsafe extern "system" fn popup_wnd_proc(
             let mut ps = windows::Win32::Graphics::Gdi::PAINTSTRUCT::default();
             unsafe {
                 let _ = windows::Win32::Graphics::Gdi::BeginPaint(hwnd, &mut ps);
-                state.renderer.render(
-                    hwnd,
-                    &state.manglish,
-                    &state.suggestions,
-                    state.selected_index,
-                    state.hover_index,
-                );
+                if state.is_visible {
+                    state.renderer.render(
+                        hwnd,
+                        &state.manglish,
+                        &state.suggestions,
+                        state.selected_index,
+                        state.hover_index,
+                    );
+                }
                 let _ = windows::Win32::Graphics::Gdi::EndPaint(hwnd, &ps);
             }
             LRESULT(0)
@@ -392,12 +426,23 @@ unsafe extern "system" fn popup_wnd_proc(
                 .renderer
                 .row_at_physical_y(y, state.suggestions.len().min(7))
             {
-                let _ = state.event_tx.send(PopupEvent::ItemClicked(idx));
+                if state.is_visible {
+                    let _ = state.event_tx.send(PopupEvent::ItemClicked {
+                        index: idx, word: state.suggestions[idx].clone(),
+                        epoch: state.epoch, generation: state.generation,
+                    });
+                }
             }
             LRESULT(0)
         }
-        WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+        WM_TIMER if wparam.0 == IDLE_RELEASE_TIMER => {
+            if !state.is_visible && state.hidden_since.is_some_and(|t| {
+                t.elapsed() >= Duration::from_millis(u64::from(IDLE_RELEASE_MS))
+            }) {
+                // Do not discard text formats or graphics factories: keep the fast path warm.
+                state.renderer.release_hidden_surface();
+                cancel_idle_release(state);
+            }
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -408,17 +453,10 @@ fn process_pending_commands(state: &mut WindowState) {
     while let Ok(cmd) = state.cmd_rx.try_recv() {
         match cmd {
             PopupCommand::UpdatePreferences(prefs) => {
-                if state.supports_acrylic {
-                    apply_acrylic_backdrop(state.hwnd, &prefs);
-                } else {
-                    let alpha = (prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
-                    unsafe {
-                        let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), alpha, LWA_ALPHA);
-                    }
-                }
-                apply_backdrop_theme(state.hwnd, &prefs.popup_background_color);
                 let font_sz = prefs.popup_font_size;
-                state.renderer.update_preferences(prefs);
+                state.prefs = prefs;
+                state.dark_theme = system_uses_dark_theme();
+                apply_effective_preferences(state);
                 if state.is_visible {
                     let logical_h = logical_popup_height_for_font(state.suggestions.len(), font_sz);
                     let scaled_w = (layout::LOGICAL_WIDTH as f64 * state.scale_factor).round() as i32;
@@ -438,34 +476,23 @@ fn process_pending_commands(state: &mut WindowState) {
                     state.renderer.resize(scaled_w as u32, scaled_h as u32);
                 }
             }
-            PopupCommand::Hide => {
-                if state.is_visible {
-                    unsafe {
-                        let _ = ShowWindow(state.hwnd, SW_HIDE);
-                    }
-                    state.is_visible = false;
-                }
-                state.is_anchored = false;
-                state.hover_index = None;
-                state.manglish.clear();
-                state.suggestions.clear();
-            }
+            PopupCommand::Hide => hide_popup(state),
             PopupCommand::Show {
+                epoch,
+                generation,
                 manglish,
                 suggestions,
                 selected_index,
             } => {
                 if suggestions.is_empty() {
-                    if state.is_visible {
-                        unsafe {
-                            let _ = ShowWindow(state.hwnd, SW_HIDE);
-                        }
-                        state.is_visible = false;
-                    }
-                    state.is_anchored = false;
+                    hide_popup(state);
                     continue;
                 }
+                cancel_idle_release(state);
+                ensure_backdrop(state);
 
+                state.epoch = epoch;
+                state.generation = generation;
                 state.manglish = manglish;
                 state.suggestions = suggestions;
                 state.selected_index = selected_index.min(state.suggestions.len() - 1);
@@ -476,6 +503,8 @@ fn process_pending_commands(state: &mut WindowState) {
                 );
 
                 if !state.is_anchored {
+                    // Also refresh on the next popup, even if a theme broadcast was missed.
+                    refresh_theme(state);
                     let (pt, is_mouse) = match get_caret_position() {
                         Some(p) => (p, false),
                         None => (
@@ -548,6 +577,84 @@ fn process_pending_commands(state: &mut WindowState) {
                 }
             }
         }
+    }
+}
+
+fn hide_popup(state: &mut WindowState) {
+    if state.is_visible {
+        state.is_visible = false;
+        unsafe {
+            let _ = ShowWindow(state.hwnd, SW_HIDE);
+            let id = SetTimer(Some(state.hwnd), IDLE_RELEASE_TIMER, IDLE_RELEASE_MS, None);
+            state.hidden_since = (id != 0).then(Instant::now);
+        }
+    }
+    state.is_anchored = false;
+    state.hover_index = None;
+    state.manglish.clear();
+    state.suggestions.clear();
+}
+
+fn cancel_idle_release(state: &mut WindowState) {
+    if state.hidden_since.take().is_some() {
+        unsafe { let _ = KillTimer(Some(state.hwnd), IDLE_RELEASE_TIMER); }
+    }
+}
+
+// The hidden HWND is required for messaging but does not need a DWM
+// acrylic surface until the first actual suggestion popup.
+fn ensure_backdrop(state: &mut WindowState) {
+    if state.backdrop_initialized { return; }
+    state.dark_theme = system_uses_dark_theme();
+    let prefs = state.prefs.resolved_popup_colors(state.dark_theme);
+    unsafe {
+        let round = DWMWCP_ROUND.0;
+        let _ = DwmSetWindowAttribute(state.hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+            &round as *const _ as *const _, std::mem::size_of::<i32>() as u32);
+        let margins = MARGINS {
+            cxLeftWidth: -1, cxRightWidth: -1, cyTopHeight: -1, cyBottomHeight: -1,
+        };
+        let _ = DwmExtendFrameIntoClientArea(state.hwnd, &margins);
+        apply_backdrop_theme(state.hwnd, &prefs.popup_background_color);
+        state.supports_acrylic = apply_acrylic_backdrop(state.hwnd, &prefs);
+        if !state.supports_acrylic {
+            let ex = GetWindowLongPtrW(state.hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(state.hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            let alpha = (prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
+            let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+    state.renderer.set_acrylic_support(state.supports_acrylic);
+    state.renderer.update_preferences(prefs);
+    state.backdrop_initialized = true;
+}
+
+fn refresh_theme(state: &mut WindowState) {
+    let dark = system_uses_dark_theme();
+    if dark != state.dark_theme {
+        state.dark_theme = dark;
+        apply_effective_preferences(state);
+    }
+}
+
+fn apply_effective_preferences(state: &mut WindowState) {
+    let prefs = state.prefs.resolved_popup_colors(state.dark_theme);
+    if !state.backdrop_initialized {
+        state.renderer.update_preferences(prefs);
+        return;
+    }
+    if state.supports_acrylic {
+        apply_acrylic_backdrop(state.hwnd, &prefs);
+    } else {
+        let alpha = (prefs.popup_opacity.clamp(0.1, 1.0) * 255.0) as u8;
+        unsafe {
+            let _ = SetLayeredWindowAttributes(state.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+        }
+    }
+    apply_backdrop_theme(state.hwnd, &prefs.popup_background_color);
+    state.renderer.update_preferences(prefs);
+    if state.is_visible {
+        unsafe { let _ = InvalidateRect(Some(state.hwnd), None, false); }
     }
 }
 

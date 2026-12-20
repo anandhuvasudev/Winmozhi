@@ -25,9 +25,10 @@ use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{w, Result};
 
 pub struct PopupRenderer {
-    d2d_factory: ID2D1Factory,
-    dwrite_factory: IDWriteFactory,
+    d2d_factory: Option<ID2D1Factory>,
+    dwrite_factory: Option<IDWriteFactory>,
     render_target: Option<ID2D1HwndRenderTarget>,
+    pixel_size: Option<(u32, u32)>,
     text_brush: Option<ID2D1SolidColorBrush>,
     header_brush: Option<ID2D1SolidColorBrush>,
     selection_brush: Option<ID2D1SolidColorBrush>,
@@ -43,32 +44,29 @@ pub struct PopupRenderer {
 
 impl PopupRenderer {
     pub fn new(supports_acrylic: bool, prefs: LocalPreferences) -> Result<Self> {
-        unsafe {
-            let d2d_factory: ID2D1Factory = D2D1CreateFactory(
-                D2D1_FACTORY_TYPE_SINGLE_THREADED,
-                Some(&D2D1_FACTORY_OPTIONS::default()),
-            )?;
-            let dwrite_factory: IDWriteFactory =
-                DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        Ok(Self {
+            d2d_factory: None,
+            dwrite_factory: None,
+            render_target: None,
+            pixel_size: None,
+            text_brush: None,
+            header_brush: None,
+            selection_brush: None,
+            hover_brush: None,
+            border_brush: None,
+            header_format: None,
+            item_format: None,
+            dpi: 96.0,
+            supports_acrylic,
+            prefs,
+            utf16_scratch: Vec::new(),
+        })
+    }
 
-            let mut renderer = Self {
-                d2d_factory,
-                dwrite_factory,
-                render_target: None,
-                text_brush: None,
-                header_brush: None,
-                selection_brush: None,
-                hover_brush: None,
-                border_brush: None,
-                header_format: None,
-                item_format: None,
-                dpi: 96.0,
-                supports_acrylic,
-                prefs,
-                utf16_scratch: Vec::with_capacity(64),
-            };
-            renderer.rebuild_text_formats()?;
-            Ok(renderer)
+    pub fn set_acrylic_support(&mut self, supports_acrylic: bool) {
+        if self.supports_acrylic != supports_acrylic {
+            self.discard_device_resources();
+            self.supports_acrylic = supports_acrylic;
         }
     }
 
@@ -77,9 +75,14 @@ impl PopupRenderer {
     }
 
     pub fn update_preferences(&mut self, prefs: LocalPreferences) {
+        let font_changed = self.prefs.popup_font_size != prefs.popup_font_size;
+        let color_changed = self.prefs.popup_text_color != prefs.popup_text_color;
         self.prefs = prefs;
-        let _ = self.rebuild_text_formats();
-        self.discard_brushes();
+        if font_changed && self.header_format.is_some() {
+            self.header_format = None;
+            self.item_format = None;
+        }
+        if color_changed { self.discard_brushes(); }
     }
 
     pub fn set_dpi(&mut self, dpi: u32) {
@@ -95,13 +98,13 @@ impl PopupRenderer {
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
+        let requested = (width.max(1), height.max(1));
+        if self.pixel_size == Some(requested) { return; }
         if let Some(rt) = &self.render_target {
-            let size = D2D_SIZE_U {
-                width: width.max(1),
-                height: height.max(1),
-            };
+            let size = D2D_SIZE_U { width: requested.0, height: requested.1 };
             unsafe {
-                let _ = rt.Resize(&size);
+                if rt.Resize(&size).is_err() { self.discard_device_resources(); }
+                else { self.pixel_size = Some(requested); }
             }
         }
     }
@@ -114,9 +117,16 @@ impl PopupRenderer {
         self.border_brush = None;
     }
 
+    /// Drop the hidden window surface and brushes after a long idle pause.
+    /// Factories, text formats, font size and DPI survive for the next draw.
+    pub fn release_hidden_surface(&mut self) {
+        self.discard_device_resources();
+    }
+
     fn discard_device_resources(&mut self) {
         self.discard_brushes();
         self.render_target = None;
+        self.pixel_size = None;
     }
 
     fn rebuild_text_formats(&mut self) -> Result<()> {
@@ -124,7 +134,11 @@ impl PopupRenderer {
         let header_size = (item_size - 4.0).max(10.0);
 
         unsafe {
-            let header_fmt = self.dwrite_factory.CreateTextFormat(
+            if self.dwrite_factory.is_none() {
+                self.dwrite_factory = Some(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?);
+            }
+            let factory = self.dwrite_factory.as_ref().unwrap();
+            let header_fmt = factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -137,7 +151,7 @@ impl PopupRenderer {
             let _ = header_fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
             let _ = header_fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
 
-            let item_fmt = self.dwrite_factory.CreateTextFormat(
+            let item_fmt = factory.CreateTextFormat(
                 w!("Segoe UI"),
                 None,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
@@ -158,7 +172,16 @@ impl PopupRenderer {
 
     fn ensure_device_resources(&mut self, hwnd: HWND) -> Result<()> {
         unsafe {
+            if self.header_format.is_none() || self.item_format.is_none() {
+                self.rebuild_text_formats()?;
+            }
             if self.render_target.is_none() {
+                if self.d2d_factory.is_none() {
+                    self.d2d_factory = Some(D2D1CreateFactory(
+                        D2D1_FACTORY_TYPE_SINGLE_THREADED,
+                        Some(&D2D1_FACTORY_OPTIONS::default()),
+                    )?);
+                }
                 let mut rc = RECT::default();
                 let _ = GetClientRect(hwnd, &mut rc);
                 let width = (rc.right - rc.left).max(1) as u32;
@@ -189,13 +212,16 @@ impl PopupRenderer {
 
                 let rt = self
                     .d2d_factory
+                    .as_ref().unwrap()
                     .CreateHwndRenderTarget(&rt_props, &hwnd_props)?;
                 rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.render_target = Some(rt);
+                self.pixel_size = Some((width, height));
             }
 
             let rt = self.render_target.as_ref().unwrap();
-            if self.text_brush.is_none() {
+            if self.text_brush.is_none() || self.header_brush.is_none() || self.selection_brush.is_none()
+                || self.hover_brush.is_none() || self.border_brush.is_none() {
                 let txt = parse_hex_color(&self.prefs.popup_text_color, (1.0, 1.0, 1.0));
                 self.text_brush = Some(rt.CreateSolidColorBrush(&txt, None)?);
 

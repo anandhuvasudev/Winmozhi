@@ -1,18 +1,14 @@
+use std::sync::OnceLock;
 use std::time::Duration;
 use ureq::Agent;
 
 pub struct GoogleOnlineEngine {
-    agent: Agent,
+    agent: OnceLock<Agent>,
 }
 
 impl GoogleOnlineEngine {
     pub fn new() -> Self {
-        let config = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(3)))
-            .build();
-        Self {
-            agent: config.into(),
-        }
+        Self { agent: OnceLock::new() }
     }
 
     pub fn get_suggestions(&self, manglish: &str) -> Vec<String> {
@@ -26,8 +22,11 @@ impl GoogleOnlineEngine {
             "https://inputtools.google.com/request?text={encoded}&itc=ml-t-i0-und&num=7&cp=0&cs=1&ie=utf-8&oe=utf-8"
         );
 
-        let Ok(mut resp) = self
-            .agent
+        // Avoid constructing a network/TLS client until the online engine is used.
+        let agent = self.agent.get_or_init(|| {
+            Agent::config_builder().timeout_global(Some(Duration::from_secs(3))).build().into()
+        });
+        let Ok(mut resp) = agent
             .get(&url)
             .header("User-Agent", "Winmozhi/1.0 (Windows NT 10.0; Win64; x64)")
             .call()

@@ -3,6 +3,7 @@ use crate::mozhi_parser::SimpleMozhiParser;
 use crate::offline_engine::FstOfflineEngine;
 use crate::online_engine::GoogleOnlineEngine;
 use std::sync::Arc;
+use std::borrow::Cow;
 
 pub struct HybridTransliterationEngine {
     pub offline: Arc<FstOfflineEngine>,
@@ -31,7 +32,7 @@ impl HybridTransliterationEngine {
 
         let mut results: Vec<String> = Vec::with_capacity(7);
 
-        // 1. Learned user vocabulary (lock-free RAM: exact + prefix + phonetic skeleton)
+        // 1. Learned user vocabulary (in-memory index: exact + prefix + phonetic skeleton)
         for w in self.learned.find_suggestions(trimmed, 4) {
             push_unique(&mut results, w);
         }
@@ -85,10 +86,16 @@ impl HybridTransliterationEngine {
     }
 }
 
-fn normalize_malayalam_for_dedup(s: &str) -> String {
-    s.replace("\u{0D46}\u{0D3E}", "\u{0D4A}") // െ + ാ -> ൊ
-        .replace("\u{0D47}\u{0D3E}", "\u{0D4B}") // േ + ാ -> ോ
-        .replace("\u{0D46}\u{0D57}", "\u{0D4C}") // െ + ൗ -> ൌ
+fn normalize_malayalam_for_dedup(s: &str) -> Cow<'_, str> {
+    // Most dictionary and online words are already in composed form.
+    // Avoid three heap allocations for every comparison in that common case.
+    if !s.contains("\u{0D46}\u{0D3E}") && !s.contains("\u{0D47}\u{0D3E}")
+        && !s.contains("\u{0D46}\u{0D57}") {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.replace("\u{0D46}\u{0D3E}", "\u{0D4A}")
+        .replace("\u{0D47}\u{0D3E}", "\u{0D4B}")
+        .replace("\u{0D46}\u{0D57}", "\u{0D4C}"))
 }
 
 fn push_unique(list: &mut Vec<String>, candidate: String) {

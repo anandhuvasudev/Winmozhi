@@ -119,9 +119,5 @@ pub fn hit_test_row_with_font(dip_y: f32, item_count: usize, font_size: u32) -> 
         return None;
     }
     let idx = ((dip_y - list_top) / row_height(font_size)).floor() as usize;
-    if idx < item_count {
-        Some(idx)
-    } else {
-        None
-    }
+    if idx < item_count { Some(idx) } else { None }
 }

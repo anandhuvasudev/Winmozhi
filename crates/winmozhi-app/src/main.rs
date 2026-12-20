@@ -7,7 +7,7 @@ mod notices;
 use orchestrator::AppOrchestrator;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -16,6 +16,7 @@ use windows_reactor::*;
 use winmozhi_core::{
     FstOfflineEngine, GoogleOnlineEngine, HybridTransliterationEngine, LearnedStore,
     LocalPreferences,
+    models::{AUTO_POPUP_COLOR, is_auto_popup_color},
 };
 use winmozhi_hooks::KeyboardHookService;
 use winmozhi_popup::{PopupCommand, PopupController};
@@ -62,6 +63,7 @@ struct AppServices {
     _orchestrator: Arc<AppOrchestrator>,
     icon_path: PathBuf,
     bridge_hwnd: Arc<AtomicIsize>,
+    quit_requested: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -99,9 +101,10 @@ impl Application for WinmozhiApp {
             .map(|p| p.is_hook_enabled)
             .unwrap_or(true);
 
-        // Show Settings window on launch (matching App.xaml.cs OnLaunched)
-        context.show_window("settings");
-        notices::check_for_updates(false);
+        // Normal launches still open settings. Startup can stay in the tray.
+        if !std::env::args_os().any(|arg| arg == "--background") {
+            context.show_window("settings");
+        }
 
         Self {
             services: Arc::clone(services),
@@ -113,10 +116,11 @@ impl Application for WinmozhiApp {
     fn update(&mut self, message: AppMsg, context: &ApplicationContext<Self>) {
         match message {
             AppMsg::ShowSettings => context.show_window("settings"),
-            AppMsg::CheckUpdates => notices::check_for_updates(true),
+            AppMsg::CheckUpdates => notices::open_store(),
             AppMsg::SupportProject => notices::show_support(),
             AppMsg::HookToggled(val) => self.is_enabled = val,
             AppMsg::Quit => {
+                self.services.quit_requested.store(true, Ordering::Release);
                 context.exit();
             }
         }
@@ -132,7 +136,7 @@ impl Application for WinmozhiApp {
                 },
                 MenuItem::Item {
                     key: Key::from("updates"),
-                    label: "What’s new / Check for updates".into(),
+                    label: "What’s new / Check for updates (Microsoft Store)".into(),
                     enabled: true,
                 },
                 MenuItem::Item {
@@ -197,6 +201,8 @@ enum WinMsg {
     ToggleOnline(bool),
     ToggleFml(bool),
     ToggleMl(bool),
+    ResetBgColor,
+    ResetTxtColor,
     BgColorChanged(Color),
     TxtColorChanged(Color),
     FontSizeChanged(f64),
@@ -219,6 +225,8 @@ struct SettingsWindow {
     is_online: bool,
     is_fml: bool,
     is_ml: bool,
+    bg_auto: bool,
+    txt_auto: bool,
     bg_color: Color,
     txt_color: Color,
     font_size: u32,
@@ -237,8 +245,9 @@ impl Component for SettingsWindow {
 
     fn create(input: &Self::Input, context: &ComponentContext<Self>) -> Self {
         let prefs = input.services.prefs.read().unwrap().clone();
-        let (br, bg, bb) = system::parse_color_hex(&prefs.popup_background_color, (0, 0, 0));
-        let (tr, tg, tb) = system::parse_color_hex(&prefs.popup_text_color, (255, 255, 255));
+        let effective = prefs.resolved_popup_colors(winmozhi_popup::system_uses_dark_theme());
+        let (br, bg, bb) = system::parse_color_hex(&effective.popup_background_color, (0, 0, 0));
+        let (tr, tg, tb) = system::parse_color_hex(&effective.popup_text_color, (255, 255, 255));
         let show_guide = if prefs.is_first_run {
             if let Ok(mut p) = input.services.prefs.write() {
                 p.is_first_run = false;
@@ -257,6 +266,8 @@ impl Component for SettingsWindow {
             is_online: prefs.is_online_engine_enabled,
             is_fml: prefs.is_fml_font_mode_enabled,
             is_ml: prefs.is_ml_font_mode_enabled,
+            bg_auto: is_auto_popup_color(&prefs.popup_background_color),
+            txt_auto: is_auto_popup_color(&prefs.popup_text_color),
             bg_color: Color::argb(255, br, bg, bb),
             txt_color: Color::argb(255, tr, tg, tb),
             font_size: prefs.popup_font_size,
@@ -325,11 +336,28 @@ impl Component for SettingsWindow {
                     let _ = p.save();
                 }
             }
+            WinMsg::ResetBgColor => {
+                self.bg_auto = true;
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_background_color = AUTO_POPUP_COLOR.into();
+                    self.services.popup.send(PopupCommand::UpdatePreferences(p.clone()));
+                    let _ = p.save();
+                }
+            }
+            WinMsg::ResetTxtColor => {
+                self.txt_auto = true;
+                if let Ok(mut p) = self.services.prefs.write() {
+                    p.popup_text_color = AUTO_POPUP_COLOR.into();
+                    self.services.popup.send(PopupCommand::UpdatePreferences(p.clone()));
+                    let _ = p.save();
+                }
+            }
             WinMsg::BgColorChanged(c) => {
                 let next = Color::argb(255, c.r, c.g, c.b);
                 if next == self.bg_color {
                     return;
                 }
+                self.bg_auto = false;
                 self.bg_color = next;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_background_color = system::color_to_hex(c.r, c.g, c.b);
@@ -345,6 +373,7 @@ impl Component for SettingsWindow {
                 if next == self.txt_color {
                     return;
                 }
+                self.txt_auto = false;
                 self.txt_color = next;
                 if let Ok(mut p) = self.services.prefs.write() {
                     p.popup_text_color = system::color_to_hex(c.r, c.g, c.b);
@@ -526,21 +555,31 @@ impl Component for SettingsWindow {
 
         // 3. Personalize Popup
         let bg_picker = DropDownButton::new()
-            .content("Edit")
+            .content(if self.bg_auto { "Auto" } else { "Edit" })
             .flyout_with(Flyout::rich(
-                ColorPicker::new()
-                    .color(self.bg_color)
-                    .is_alpha_enabled(false)
-                    .on_color_changed(context.callback(WinMsg::BgColorChanged)),
+                StackPanel::new().spacing(8.0).children((
+                    ColorPicker::new()
+                        .color(self.bg_color)
+                        .is_alpha_enabled(false)
+                        .on_color_changed(context.callback(WinMsg::BgColorChanged)),
+                    Button::new()
+                        .content("Use system theme")
+                        .on_click(context.message(WinMsg::ResetBgColor)),
+                )),
             ));
 
         let txt_picker = DropDownButton::new()
-            .content("Edit")
+            .content(if self.txt_auto { "Auto" } else { "Edit" })
             .flyout_with(Flyout::rich(
-                ColorPicker::new()
-                    .color(self.txt_color)
-                    .is_alpha_enabled(false)
-                    .on_color_changed(context.callback(WinMsg::TxtColorChanged)),
+                StackPanel::new().spacing(8.0).children((
+                    ColorPicker::new()
+                        .color(self.txt_color)
+                        .is_alpha_enabled(false)
+                        .on_color_changed(context.callback(WinMsg::TxtColorChanged)),
+                    Button::new()
+                        .content("Use system theme")
+                        .on_click(context.message(WinMsg::ResetTxtColor)),
+                )),
             ));
 
         let personalize_section = section_panel(
@@ -555,7 +594,7 @@ impl Component for SettingsWindow {
                         .orientation(Orientation::Horizontal)
                         .spacing(8.0)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .children((color_swatch(self.bg_color), bg_picker)),
+                        .children((color_swatch(if self.bg_auto { Color::argb(0, 0, 0, 0) } else { self.bg_color }), bg_picker)),
                 ),
                 card_row_pad(
                     row_pad,
@@ -566,7 +605,7 @@ impl Component for SettingsWindow {
                         .orientation(Orientation::Horizontal)
                         .spacing(8.0)
                         .vertical_alignment(VerticalAlignment::Center)
-                        .children((color_swatch(self.txt_color), txt_picker)),
+                        .children((color_swatch(if self.txt_auto { Color::argb(0, 0, 0, 0) } else { self.txt_color }), txt_picker)),
                 ),
                 card_row_pad(
                     slider_pad,
@@ -703,7 +742,7 @@ impl Component for SettingsWindow {
         );
 
         let footer = TextBlock::new()
-            .text(concat!("v", env!("CARGO_PKG_VERSION"), " • Crafted for Malayalam"))
+            .text(concat!("v", env!("CARGO_PKG_VERSION"), " • Crafted with ❤️ for Malayalam"))
             .font_size(12.0)
             .opacity(0.45)
             .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
@@ -881,6 +920,12 @@ fn guide_step(num: &str, desc: &str) -> Grid {
 
 fn main() {
     system::install_panic_hook();
+    // The Store-only child must not acquire the single-instance lock or initialize WinUI,
+    // the hook, popup, or corpus. It exits after checking and notifying the user.
+    if std::env::args_os().any(|arg| arg == notices::UPDATE_WORKER_ARG) {
+        notices::run_helper_entry();
+        return;
+    }
 
     let bridge_hwnd = Arc::new(AtomicIsize::new(0));
     let Some(instance_guard) =
@@ -889,9 +934,11 @@ fn main() {
         return;
     };
 
+    system::lifecycle_log(format_args!("start version={} arch={} background={}",
+        env!("CARGO_PKG_VERSION"), std::env::consts::ARCH,
+        std::env::args_os().any(|arg| arg == "--background")));
     let initial_prefs = LocalPreferences::load();
     let prefs = Arc::new(RwLock::new(initial_prefs.clone()));
-    winmozhi_core::telemetry::start_heartbeat_loop(Arc::clone(&prefs));
 
     let icon_path = system::ensure_icon_file();
     let history_db = Arc::new(LearnedStore::open_default());
@@ -904,8 +951,16 @@ fn main() {
     ));
 
     let popup = Arc::new(PopupController::start(initial_prefs.clone()));
+    if popup.window_handle() == 0 {
+        system::lifecycle_log(format_args!("popup window failed to initialize"));
+        return;
+    }
     let mut raw_hook = KeyboardHookService::new(initial_prefs.is_hook_enabled);
-    raw_hook.start_hook();
+    raw_hook.set_popup_window(popup.window_handle());
+    if !raw_hook.start_hook() {
+        system::lifecycle_log(format_args!("keyboard hook failed to initialize"));
+        return;
+    }
     let hook = Arc::new(raw_hook);
 
     let bridge_for_hook = Arc::clone(&bridge_hwnd);
@@ -938,9 +993,19 @@ fn main() {
         _orchestrator: orchestrator,
         icon_path,
         bridge_hwnd,
+        quit_requested: AtomicBool::new(false),
     });
 
     // Keep instance_guard alive for the full lifetime of main()
     let _keep_guard = instance_guard;
-    let _ = App::run_application::<WinmozhiApp>(services);
+    let _update_check = notices::StartupUpdateCheck::start();
+    system::lifecycle_log(format_args!("starting WinUI application loop"));
+    let outcome = App::run_application::<WinmozhiApp>(Arc::clone(&services));
+    let requested = services.quit_requested.load(Ordering::Acquire);
+    system::lifecycle_log(format_args!("WinUI loop returned: requested_quit={requested} result={outcome:?}"));
+    // Only save on intentional quit; avoid overwriting recoverable preferences on a startup error.
+    if requested { if let Ok(p) = services.prefs.read() { let _ = p.save(); } }
+    // Shut down hook activity without changing the saved enabled preference.
+    services.hook.set_enabled(false);
+    services.popup.send(PopupCommand::Hide);
 }

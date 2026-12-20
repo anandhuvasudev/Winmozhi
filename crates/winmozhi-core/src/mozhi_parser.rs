@@ -3,7 +3,10 @@ pub struct SimpleMozhiParser;
 
 #[derive(Clone, Copy)]
 enum AtomKind {
-    Vowel { standalone: &'static str, sign: &'static str },
+    Vowel {
+        standalone: &'static str,
+        sign: &'static str,
+    },
     Consonant(&'static str),
 }
 
@@ -184,16 +187,76 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         ("chh", AtomKind::Consonant("ഛ")),
         ("thh", AtomKind::Consonant("ഥ")),
         ("shh", AtomKind::Consonant("ഷ")),
-        ("aa", AtomKind::Vowel { standalone: "ആ", sign: "ാ" }),
-        ("ee", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
-        ("ii", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
-        ("oo", AtomKind::Vowel { standalone: "ഊ", sign: "ൂ" }),
-        ("uu", AtomKind::Vowel { standalone: "ഊ", sign: "ൂ" }),
-        ("ae", AtomKind::Vowel { standalone: "ഏ", sign: "േ" }),
-        ("ai", AtomKind::Vowel { standalone: "ഐ", sign: "ൈ" }),
-        ("au", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
-        ("ou", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
-        ("ow", AtomKind::Vowel { standalone: "ഔ", sign: "ൗ" }),
+        (
+            "aa",
+            AtomKind::Vowel {
+                standalone: "ആ",
+                sign: "ാ",
+            },
+        ),
+        (
+            "ee",
+            AtomKind::Vowel {
+                standalone: "ഈ",
+                sign: "ീ",
+            },
+        ),
+        (
+            "ii",
+            AtomKind::Vowel {
+                standalone: "ഈ",
+                sign: "ീ",
+            },
+        ),
+        (
+            "oo",
+            AtomKind::Vowel {
+                standalone: "ഊ",
+                sign: "ൂ",
+            },
+        ),
+        (
+            "uu",
+            AtomKind::Vowel {
+                standalone: "ഊ",
+                sign: "ൂ",
+            },
+        ),
+        (
+            "ae",
+            AtomKind::Vowel {
+                standalone: "ഏ",
+                sign: "േ",
+            },
+        ),
+        (
+            "ai",
+            AtomKind::Vowel {
+                standalone: "ഐ",
+                sign: "ൈ",
+            },
+        ),
+        (
+            "au",
+            AtomKind::Vowel {
+                standalone: "ഔ",
+                sign: "ൗ",
+            },
+        ),
+        (
+            "ou",
+            AtomKind::Vowel {
+                standalone: "ഔ",
+                sign: "ൗ",
+            },
+        ),
+        (
+            "ow",
+            AtomKind::Vowel {
+                standalone: "ഔ",
+                sign: "ൗ",
+            },
+        ),
         ("kh", AtomKind::Consonant("ഖ")),
         ("gh", AtomKind::Consonant("ഘ")),
         ("ng", AtomKind::Consonant("ങ്ങ")),
@@ -210,23 +273,89 @@ fn match_token(s: &str) -> Option<(usize, AtomKind)> {
         ("Sh", AtomKind::Consonant("ഷ")),
         ("zh", AtomKind::Consonant("ഴ")),
         ("rr", AtomKind::Consonant("റ്റ")),
-        ("A", AtomKind::Vowel { standalone: "ആ", sign: "ാ" }),
-        ("I", AtomKind::Vowel { standalone: "ഈ", sign: "ീ" }),
-        ("U", AtomKind::Vowel { standalone: "ഊ", sign: "ൂ" }),
-        ("E", AtomKind::Vowel { standalone: "ഏ", sign: "േ" }),
-        ("O", AtomKind::Vowel { standalone: "ഓ", sign: "ോ" }),
-        ("R", AtomKind::Vowel { standalone: "ഋ", sign: "ൃ" }),
+        (
+            "A",
+            AtomKind::Vowel {
+                standalone: "ആ",
+                sign: "ാ",
+            },
+        ),
+        (
+            "I",
+            AtomKind::Vowel {
+                standalone: "ഈ",
+                sign: "ീ",
+            },
+        ),
+        (
+            "U",
+            AtomKind::Vowel {
+                standalone: "ഊ",
+                sign: "ൂ",
+            },
+        ),
+        (
+            "E",
+            AtomKind::Vowel {
+                standalone: "ഏ",
+                sign: "േ",
+            },
+        ),
+        (
+            "O",
+            AtomKind::Vowel {
+                standalone: "ഓ",
+                sign: "ോ",
+            },
+        ),
+        (
+            "R",
+            AtomKind::Vowel {
+                standalone: "ഋ",
+                sign: "ൃ",
+            },
+        ),
         ("T", AtomKind::Consonant("ട")),
         ("D", AtomKind::Consonant("ഡ")),
         ("N", AtomKind::Consonant("ണ")),
         ("L", AtomKind::Consonant("ള")),
         ("S", AtomKind::Consonant("ഷ")),
         ("C", AtomKind::Consonant("ഛ")),
-        ("a", AtomKind::Vowel { standalone: "അ", sign: "" }),
-        ("i", AtomKind::Vowel { standalone: "ഇ", sign: "ി" }),
-        ("u", AtomKind::Vowel { standalone: "ഉ", sign: "ു" }),
-        ("e", AtomKind::Vowel { standalone: "എ", sign: "െ" }),
-        ("o", AtomKind::Vowel { standalone: "ഒ", sign: "ൊ" }),
+        (
+            "a",
+            AtomKind::Vowel {
+                standalone: "അ",
+                sign: "",
+            },
+        ),
+        (
+            "i",
+            AtomKind::Vowel {
+                standalone: "ഇ",
+                sign: "ി",
+            },
+        ),
+        (
+            "u",
+            AtomKind::Vowel {
+                standalone: "ഉ",
+                sign: "ു",
+            },
+        ),
+        (
+            "e",
+            AtomKind::Vowel {
+                standalone: "എ",
+                sign: "െ",
+            },
+        ),
+        (
+            "o",
+            AtomKind::Vowel {
+                standalone: "ഒ",
+                sign: "ൊ",
+            },
+        ),
         ("k", AtomKind::Consonant("ക")),
         ("g", AtomKind::Consonant("ഗ")),
         ("c", AtomKind::Consonant("ച")),

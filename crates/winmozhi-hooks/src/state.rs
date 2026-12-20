@@ -7,6 +7,7 @@ pub struct CaretPoint {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HookEvent {
     WordTyped(String),
+    WordEdited(String),
     InsertRequested(String),
     SelectionDelta(i32),
     StateChanged(bool),
@@ -28,6 +29,15 @@ pub struct HookStateMachine {
     pub enabled: bool,
     pub popup_visible: bool,
     pub last_fg_hwnd: usize,
+    pub last_focus_hwnd: usize,
+    pub(crate) word_started_tick: Option<u32>,
+    // Only unfinished words already tracked by the hook, never a document history.
+    pub(crate) suspended: Vec<(usize, usize, String)>,
+    pub(crate) resume_allowed: bool,
+    pub(crate) resume_deletions: usize,
+    pub(crate) input_revision: u64,
+    pub(crate) pending_commits: usize,
+
 }
 
 impl HookStateMachine {
@@ -151,25 +161,34 @@ impl HookStateMachine {
             }
         }
 
+        // Shift+Tab is native backward focus navigation, never a suggestion key.
+        if vk == 0x09 && self.shift_down {
+            self.clear_buffer(&mut events);
+            return (KeyDecision::PassThrough, events);
+        }
+
         // Commit keys: Space, Enter, Tab
         if !self.buffer.is_empty() {
             match vk {
                 0x20 => {
                     // VK_SPACE
                     self.buffer.clear();
+                    self.popup_visible = false;
                     events.push(HookEvent::InsertRequested(" ".to_string()));
                     return (KeyDecision::Consume, events);
                 }
                 0x0D => {
                     // VK_RETURN
                     self.buffer.clear();
+                    self.popup_visible = false;
                     events.push(HookEvent::InsertRequested(String::new()));
                     return (KeyDecision::Consume, events);
                 }
                 0x09 => {
-                    // VK_TAB
+                    // Commit the word, then replay an actual Tab to move to the next control.
                     self.buffer.clear();
-                    events.push(HookEvent::InsertRequested(" ".to_string()));
+                    self.popup_visible = false;
+                    events.push(HookEvent::InsertRequested("\t".to_string()));
                     return (KeyDecision::Consume, events);
                 }
                 _ => {}
@@ -178,6 +197,7 @@ impl HookStateMachine {
             // Punctuation commit (.,!?;:)
             if let Some(punct) = punctuation_for_vk(vk, self.shift_down) {
                 self.buffer.clear();
+                self.popup_visible = false;
                 events.push(HookEvent::InsertRequested(punct.to_string()));
                 return (KeyDecision::Consume, events);
             }
@@ -188,7 +208,8 @@ impl HookStateMachine {
             // VK_BACK
             if !self.buffer.is_empty() {
                 self.buffer.pop();
-                events.push(HookEvent::WordTyped(self.buffer.clone()));
+                self.popup_visible = false; // previous suggestions are no longer selectable
+                events.push(HookEvent::WordEdited(self.buffer.clone()));
             }
             return (KeyDecision::PassThrough, events);
         }

@@ -11,16 +11,20 @@ fn main() {
     let learned = Arc::new(LearnedStore::open_in_memory());
     let engine = HybridTransliterationEngine::new(offline, online, learned);
     let mut hook = KeyboardHookService::new(true);
-    hook.start_hook();
+    assert!(hook.start_hook(), "Unable to install keyboard hook");
 
     println!("Winmozhi CLI IME running!");
     println!("Open Notepad, type 'njaan' + Space (or Ctrl+Shift+M to toggle). Press Ctrl+C here to quit.");
 
     let mut current_word = String::new();
 
-    for event in hook.receiver().iter() {
-        match event {
-            HookEvent::WordTyped(w) => {
+    for notification in hook.receiver().iter() {
+        let epoch = notification.epoch;
+        if !hook.epoch_is_current(epoch) && !matches!(&notification.event, HookEvent::StateChanged(_)) {
+            continue;
+        }
+        match notification.event {
+            HookEvent::WordTyped(w) | HookEvent::WordEdited(w) => {
                 current_word = w.clone();
                 if !w.is_empty() {
                     let instant = engine.get_instant_suggestions(&w);
@@ -36,7 +40,7 @@ fn main() {
                         .unwrap_or_else(|| SimpleMozhiParser::parse(&current_word));
                     let len = current_word.chars().count();
                     println!("Replacing '{current_word}' -> '{ml}{trailing}'");
-                    hook.replace_word(len, &ml, &trailing);
+                    hook.replace_word_if_current(epoch, len, &ml, &trailing);
                     current_word.clear();
                 }
             }

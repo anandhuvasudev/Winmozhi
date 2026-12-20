@@ -7,6 +7,7 @@ edition.workspace = true
 winmozhi-core.workspace = true
 winmozhi-hooks.workspace = true
 crossbeam-channel.workspace = true
+windows-registry = "0.101"
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Direct2D",

@@ -6,7 +6,6 @@ pub mod mozhi_parser;
 pub mod offline_engine;
 pub mod online_engine;
 pub mod phonetic;
-pub mod telemetry;
 
 pub use fml_converter::FmlConverter;
 pub use hybrid_engine::HybridTransliterationEngine;
@@ -75,3 +74,6 @@ mod tests {
         assert!(!hybrid.get_instant_suggestions("njan").is_empty());
     }
 }
+
+#[cfg(test)]
+mod corpus_index;

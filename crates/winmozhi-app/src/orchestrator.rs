@@ -1,4 +1,4 @@
-use crossbeam_channel::{select, unbounded, RecvTimeoutError, Sender};
+use crossbeam_channel::{bounded, select, unbounded, Receiver, RecvTimeoutError, Sender, TrySendError};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
@@ -9,12 +9,38 @@ use winmozhi_hooks::{get_foreground_process_name, HookEvent, KeyboardHookService
 use winmozhi_popup::{PopupCommand, PopupController, PopupEvent};
 
 struct SharedState {
+    epoch: u64,
     sync_manglish: String,
     generation: u64,
     displayed_manglish: String,
     suggestions: Vec<String>,
     selected_index: usize,
     user_moved_selection: bool,
+}
+
+// Single-producer, one-slot mailbox: superseded jobs may be dropped, but
+// the most recent job is retained. Never block a keyboard-event producer.
+struct LatestSender<T> {
+    tx: Sender<T>,
+    eviction_rx: Receiver<T>,
+}
+impl<T> LatestSender<T> {
+    fn channel() -> (Self, Receiver<T>) {
+        let (tx, rx) = bounded(1);
+        (Self { tx, eviction_rx: rx.clone() }, rx)
+    }
+    fn send_latest(&self, mut value: T) {
+        loop {
+            match self.tx.try_send(value) {
+                Ok(()) | Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(new_value)) => {
+                    value = new_value;
+                    // The worker might already have consumed the older value.
+                    let _ = self.eviction_rx.try_recv();
+                }
+            }
+        }
+    }
 }
 
 struct OnlineJob {
@@ -29,8 +55,8 @@ pub struct AppOrchestrator {
     popup: Arc<PopupController>,
     prefs: Arc<RwLock<LocalPreferences>>,
     state: Arc<Mutex<SharedState>>,
-    debounce_tx: Sender<(u64, String)>,
-    online_tx: Sender<OnlineJob>,
+    debounce_tx: LatestSender<(u64, u64, String)>,
+    online_tx: LatestSender<OnlineJob>,
     db_tx: Sender<(String, String, bool)>,
 }
 
@@ -46,8 +72,9 @@ impl AppOrchestrator {
     where
         F: Fn(bool) + Send + Sync + 'static,
     {
-        let (debounce_tx, debounce_rx) = unbounded::<(u64, String)>();
-        let (online_tx, online_rx) = unbounded::<OnlineJob>();
+        let (debounce_tx, debounce_rx) = LatestSender::<(u64, u64, String)>::channel();
+        let (online_tx, online_rx) = LatestSender::<OnlineJob>::channel();
+        // Committed words are not speculative jobs: preserve every learning event.
         let (db_tx, db_rx) = unbounded::<(String, String, bool)>();
 
         let orch = Arc::new(Self {
@@ -56,6 +83,7 @@ impl AppOrchestrator {
             popup,
             prefs,
             state: Arc::new(Mutex::new(SharedState {
+                epoch: 0,
                 sync_manglish: String::new(),
                 generation: 0,
                 displayed_manglish: String::new(),
@@ -98,13 +126,17 @@ impl AppOrchestrator {
                         Err(RecvTimeoutError::Timeout) => {}
                     }
 
-                    if !orch_net.is_generation_current(job.gen_id) {
+                    if !orch_net.is_generation_current(job.gen_id)
+                        || !orch_net.prefs.read().map(|p| p.is_online_engine_enabled).unwrap_or(false)
+                    {
                         pending = online_rx.recv().ok();
                         continue;
                     }
 
                     let online = orch_net.engine.get_online_suggestions(&job.word);
-                    if !online.is_empty() && orch_net.is_generation_current(job.gen_id) {
+                    if !online.is_empty() && orch_net.is_generation_current(job.gen_id)
+                        && orch_net.prefs.read().map(|p| p.is_online_engine_enabled).unwrap_or(false)
+                    {
                         let merged = HybridTransliterationEngine::merge_suggestions(
                             &job.instant,
                             &online,
@@ -118,7 +150,7 @@ impl AppOrchestrator {
             })
             .expect("Failed to spawn online worker");
 
-        // 3. Fast 25ms local debouncer thread
+        // 3. Local debouncer thread, including on-demand verification of resumed fields.
         let orch_deb = Arc::clone(&orch);
         thread::Builder::new()
             .name("winmozhi-debouncer".to_string())
@@ -138,7 +170,16 @@ impl AppOrchestrator {
                         Err(RecvTimeoutError::Timeout) => {}
                     }
 
-                    let (gen_id, word) = job;
+                    let (gen_id, epoch, word) = job;
+                    if !orch_deb.is_generation_current(gen_id) {
+                        pending = debounce_rx.recv().ok();
+                        continue;
+                    }
+                    // A verified return to a previously edited field publishes a new word event.
+                    if orch_deb.hook.try_resume_context(epoch, &word) {
+                        pending = debounce_rx.recv().ok();
+                        continue;
+                    }
                     if orch_deb.is_generation_current(gen_id) && !word.trim().is_empty() {
                         let instant = orch_deb.engine.get_instant_suggestions(&word);
                         if orch_deb.is_generation_current(gen_id) {
@@ -150,7 +191,7 @@ impl AppOrchestrator {
                                 .map(|p| p.is_online_engine_enabled)
                                 .unwrap_or(true);
                             if online_enabled {
-                                let _ = orch_deb.online_tx.send(OnlineJob {
+                                orch_deb.online_tx.send_latest(OnlineJob {
                                     gen_id,
                                     word,
                                     instant,
@@ -175,11 +216,18 @@ impl AppOrchestrator {
                 loop {
                     select! {
                         recv(hook_rx) -> msg => {
-                            let Ok(ev) = msg else { break; };
+                            let Ok(notification) = msg else { break; };
+                            let epoch = notification.epoch;
+                            let ev = notification.event;
+                            if !orch_ev.hook.epoch_is_current(epoch)
+                                && !matches!(&ev, HookEvent::StateChanged(_)) {
+                                continue;
+                            }
                             match ev {
-                                HookEvent::WordTyped(word) => orch_ev.on_word_typed(word),
-                                HookEvent::InsertRequested(trailing) => orch_ev.insert_selection(&trailing),
-                                HookEvent::SelectionDelta(delta) => orch_ev.move_selection(delta),
+                                HookEvent::WordTyped(word) => orch_ev.on_word_typed(epoch, word, false),
+                                HookEvent::WordEdited(word) => orch_ev.on_word_typed(epoch, word, true),
+                                HookEvent::InsertRequested(trailing) => orch_ev.insert_selection(epoch, &trailing),
+                                HookEvent::SelectionDelta(delta) => orch_ev.move_selection(epoch, delta),
                                 HookEvent::StateChanged(enabled) => {
                                     if let Ok(mut p) = orch_ev.prefs.write() {
                                         p.is_hook_enabled = enabled;
@@ -192,23 +240,33 @@ impl AppOrchestrator {
                         recv(popup_rx) -> msg => {
                             let Ok(ev) = msg else { break; };
                             match ev {
-                                PopupEvent::ItemClicked(idx) => {
+                                PopupEvent::ItemClicked { index: idx, word, epoch, generation } => {
                                     let valid = orch_ev
                                         .state
                                         .lock()
                                         .map(|mut st| {
-                                            if idx < st.suggestions.len() && !st.sync_manglish.is_empty() {
-                                                st.selected_index = idx;
-                                                st.user_moved_selection = true;
-                                                true
+                                            // An online result may reorder the same generation.
+                                            // Select the displayed word, not a now-different row.
+                                            let selected = if st.suggestions.get(idx) == Some(&word) {
+                                                Some(idx)
                                             } else {
-                                                false
+                                                st.suggestions.iter().position(|candidate| candidate == &word)
+                                            };
+                                            if let Some(selected) = selected {
+                                                if st.epoch == epoch && st.generation == generation
+                                                    && st.displayed_manglish == st.sync_manglish
+                                                    && orch_ev.hook.claim_popup_word(epoch, &st.sync_manglish)
+                                                {
+                                                    st.selected_index = selected;
+                                                    st.user_moved_selection = true;
+                                                    return true;
+                                                }
                                             }
+                                            false
                                         })
                                         .unwrap_or(false);
                                     if valid {
-                                        orch_ev.hook.clear_buffer();
-                                        orch_ev.insert_selection(" ");
+                                        orch_ev.insert_selection(epoch, " ");
                                     }
                                 }
                             }
@@ -224,23 +282,29 @@ impl AppOrchestrator {
     fn is_generation_current(&self, gen_id: u64) -> bool {
         self.state
             .lock()
-            .map(|st| st.generation == gen_id)
+            .map(|st| st.generation == gen_id && self.hook.epoch_is_current(st.epoch))
             .unwrap_or(false)
     }
 
-    fn on_word_typed(&self, word: String) {
+    fn on_word_typed(&self, epoch: u64, word: String, edited: bool) {
         let mut st = self.state.lock().unwrap();
-        st.generation += 1;
-        st.sync_manglish = word.clone();
-        st.user_moved_selection = false;
-        if word.trim().is_empty() {
+        if !self.hook.epoch_is_current(epoch) { return; }
+        // A newer context can arrive before its empty-buffer event is routed.
+        // Clear old suggestions/anchors on either path.
+        if st.epoch != epoch || word.is_empty() {
+            let had_popup = !st.suggestions.is_empty() || !st.displayed_manglish.is_empty();
             st.displayed_manglish.clear();
             st.suggestions.clear();
             st.selected_index = 0;
             self.hook.set_popup_visible(false);
-            self.popup.send(PopupCommand::Hide);
-        } else {
-            let _ = self.debounce_tx.send((st.generation, word));
+            if had_popup { self.popup.send(PopupCommand::Hide); }
+        }
+        st.epoch = epoch;
+        st.generation = st.generation.wrapping_add(1);
+        st.sync_manglish = word.clone();
+        st.user_moved_selection = false;
+        if !word.trim().is_empty() || (edited && self.hook.has_resume_candidate(epoch)) {
+            self.debounce_tx.send_latest((st.generation, epoch, word));
         }
     }
 
@@ -252,7 +316,8 @@ impl AppOrchestrator {
         preserve_selection: bool,
     ) {
         let mut st = self.state.lock().unwrap();
-        if st.generation != gen_id || st.sync_manglish != word {
+        if st.generation != gen_id || st.sync_manglish != word
+            || !self.hook.epoch_is_current(st.epoch) {
             return;
         }
 
@@ -269,24 +334,26 @@ impl AppOrchestrator {
         st.displayed_manglish = word.to_string();
         st.suggestions = suggestions;
         st.selected_index = restored;
-        let should_show = !st.suggestions.is_empty();
-
-        self.hook.set_popup_visible(should_show);
+        let should_show = !st.suggestions.is_empty() && self.hook.show_popup_for(st.epoch, word);
         if should_show {
             self.popup.send(PopupCommand::Show {
+                epoch: st.epoch,
+                generation: st.generation,
                 manglish: word.to_string(),
                 suggestions: st.suggestions.clone(),
                 selected_index: restored,
             });
         } else {
+            self.hook.set_popup_visible(false);
             self.popup.send(PopupCommand::Hide);
         }
     }
 
-    fn move_selection(&self, delta: i32) {
+    fn move_selection(&self, epoch: u64, delta: i32) {
         let mut st = self.state.lock().unwrap();
         let count = st.suggestions.len();
-        if count == 0 {
+        if count == 0 || st.epoch != epoch || !self.hook.epoch_is_current(epoch)
+            || st.displayed_manglish != st.sync_manglish {
             return;
         }
         let cur = st.selected_index as isize;
@@ -294,17 +361,21 @@ impl AppOrchestrator {
         st.selected_index = next;
         st.user_moved_selection = true;
 
+        if !self.hook.show_popup_for(epoch, &st.displayed_manglish) { return; }
         self.popup.send(PopupCommand::Show {
+            epoch,
+            generation: st.generation,
             manglish: st.displayed_manglish.clone(),
             suggestions: st.suggestions.clone(),
             selected_index: next,
         });
     }
 
-    fn insert_selection(&self, trailing_text: &str) {
-        let (manglish, chosen, manual_pick) = {
+    fn insert_selection(&self, epoch: u64, trailing_text: &str) {
+        let (mut manglish, mut chosen, mut manual_pick) = {
             let mut st = self.state.lock().unwrap();
-            st.generation += 1;
+            if st.epoch != epoch || !self.hook.epoch_is_current(epoch) { return; }
+            st.generation = st.generation.wrapping_add(1);
             let manglish = std::mem::take(&mut st.sync_manglish);
             let chosen = if !manglish.is_empty()
                 && st.displayed_manglish == manglish
@@ -326,10 +397,13 @@ impl AppOrchestrator {
             (manglish, chosen, manual_pick)
         };
 
+        if let Some(restored) = self.hook.resume_for_commit(epoch, &manglish) {
+            manglish = restored;
+            chosen = None;
+            manual_pick = false;
+        }
         if manglish.trim().is_empty() {
-            if !trailing_text.is_empty() {
-                self.hook.replace_word(0, "", trailing_text);
-            }
+            self.hook.replace_word_if_current(epoch, 0, "", trailing_text);
             return;
         }
 
@@ -344,7 +418,8 @@ impl AppOrchestrator {
             malayalam = manglish.clone();
         }
 
-        let _ = self.db_tx.send((manglish.clone(), malayalam.clone(), manual_pick));
+        // Keep the Unicode word for learning, even if legacy font output is enabled.
+        let learned_word = malayalam.clone();
 
         let (fml_enabled, ml_enabled) = self
             .prefs
@@ -363,7 +438,22 @@ impl AppOrchestrator {
             }
         }
 
-        self.hook
-            .replace_word(manglish.chars().count(), &malayalam, trailing_text);
+        if self.hook.replace_word_if_current(epoch, manglish.chars().count(), &malayalam, trailing_text) {
+            // Record only commits that were actually delivered; never learn a cancelled field.
+            let _ = self.db_tx.send((manglish, learned_word, manual_pick));
+        }
+    }
+}
+
+
+#[cfg(test)]
+mod mailbox_tests {
+    use super::LatestSender;
+    #[test]
+    fn retains_only_the_latest_suggestion_job() {
+        let (tx, rx) = LatestSender::channel();
+        for value in 0..1000 { tx.send_latest(value); }
+        assert_eq!(rx.try_recv().unwrap(), 999);
+        assert!(rx.try_recv().is_err());
     }
 }

@@ -215,13 +215,8 @@ fn match_glyph(s: &str, fml_mode: bool) -> Option<(usize, &'static str)> {
 
     // FML uses alternate extended slots for a few symbols/chillus when needed
     if fml_mode {
-        const FML_OVERRIDES: &[(&str, &str)] = &[
-            ("ർ", "À"),
-            ("ൽ", "Â"),
-            ("ൾ", "Ä"),
-            ("ൻ", "³"),
-            ("ൺ", "¬"),
-        ];
+        const FML_OVERRIDES: &[(&str, &str)] =
+            &[("ർ", "À"), ("ൽ", "Â"), ("ൾ", "Ä"), ("ൻ", "³"), ("ൺ", "¬")];
         for &(pat, glyph) in FML_OVERRIDES {
             if s.starts_with(pat) {
                 return Some((pat.len(), glyph));

@@ -1,17 +1,21 @@
-//! Release notifications run off the keyboard and UI threads.
+//! Microsoft Store update notices and voluntary support.
+use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use windows::core::PCWSTR;
+use windows::ApplicationModel::Package;
+use windows::Services::Store::StoreContext;
+use windows::core::{PCWSTR, init_mta};
+use windows::Win32::Foundation::APPMODEL_ERROR_NO_PACKAGE;
+use windows::Win32::Storage::Packaging::Appx::GetCurrentPackageFullName;
 use windows::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_OK, MB_YESNO,
+    MessageBoxW, IDYES, MB_DEFBUTTON2, MB_ICONINFORMATION, MB_YESNO,
 };
 use winmozhi_core::app_data_dir;
 
 pub const SUPPORT_URL: &str = "https://winmozhi.com/support.html";
-const RELEASES_URL: &str = "https://github.com/anandhuvasudev/Winmozhi/releases/latest";
-const API_URL: &str = "https://api.github.com/repos/anandhuvasudev/Winmozhi/releases/latest";
-const DOWNLOAD_URL: &str = "https://winmozhi.com/#download";
-static CHECKING: AtomicBool = AtomicBool::new(false);
+// Product ID already present in the original Winmozhi website.
+const STORE_URL: &str = "ms-windows-store://pdp/?ProductId=9PDWMRDZ3PB0";
 static SUPPORT_SHOWING: AtomicBool = AtomicBool::new(false);
 
 pub fn show_support() {
@@ -25,100 +29,147 @@ pub fn show_support() {
     }).is_err() { SUPPORT_SHOWING.store(false, Ordering::Release); }
 }
 
-/// Manual checks always report the result. Startup checks only report a new version,
-/// once per release, and never show network errors.
-pub fn check_for_updates(manual: bool) {
-    if CHECKING.swap(true, Ordering::AcqRel) {
+/// A tray click always opens the official listing, even for unpackaged builds.
+pub fn open_store() {
+    super::system::open_url(STORE_URL);
+}
+
+pub const UPDATE_WORKER_ARG: &str = "--store-update-worker";
+
+/// Use native identity detection rather than initializing COM/WinRT for EXE installs.
+fn definitely_unpacked() -> bool {
+    let mut length = 0;
+    (unsafe { GetCurrentPackageFullName(&mut length, None) }) == APPMODEL_ERROR_NO_PACKAGE
+}
+
+/// The child uses the same executable. Retain a parent-side fallback if the
+/// package identity cannot be carried over or the helper cannot be launched.
+#[derive(Default)]
+pub struct StartupUpdateCheck {
+    child: Arc<Mutex<Option<Child>>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StartupUpdateCheck {
+    pub fn start() -> Self {
+        let check = Self::default();
+        if definitely_unpacked() {
+            return check;
+        }
+        match std::env::current_exe().and_then(|exe| {
+            Command::new(exe).arg(UPDATE_WORKER_ARG).spawn()
+        }) {
+            Ok(child) => {
+                *check.child.lock().unwrap() = Some(child);
+                let child_slot = Arc::clone(&check.child);
+                let cancelled = Arc::clone(&check.cancelled);
+                let _ = std::thread::Builder::new()
+                    .name("winmozhi-store-helper-watch".into())
+                    .spawn(move || {
+                        loop {
+                            let fallback = {
+                                let mut slot = child_slot.lock().unwrap();
+                                let Some(child) = slot.as_mut() else { return; };
+                                match child.try_wait() {
+                                    Ok(Some(status)) => {
+                                        slot.take();
+                                        Some(!status.success())
+                                    }
+                                    Ok(None) => None,
+                                    Err(_) => return,
+                                }
+                            };
+                            if let Some(fallback) = fallback {
+                                if fallback && !cancelled.load(Ordering::Acquire) {
+                                    run_update_worker();
+                                }
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(250));
+                        }
+                    });
+            }
+            Err(_) => {
+                let _ = std::thread::Builder::new()
+                    .name("winmozhi-store-updates".into())
+                    .spawn(run_update_worker);
+            }
+        }
+        check
+    }
+}
+
+impl Drop for StartupUpdateCheck {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.child.lock() {
+            if let Some(mut child) = slot.take() {
+                if matches!(child.try_wait(), Ok(None)) && child.kill().is_ok() {
+                    let _ = child.wait();
+                }
+            }
+        }
+    }
+}
+
+/// A nonzero exit tells the parent to use the previous in-process path if the
+/// helper did not inherit package identity, instead of silently missing updates.
+pub fn run_helper_entry() {
+    if definitely_unpacked() {
+        std::process::exit(2);
+    }
+    run_update_worker();
+}
+
+/// Best-effort startup notification for MSIX installations. Unpackaged builds
+/// retain the manual Store link. This entry point never initializes the IME or Settings.
+pub fn run_update_worker() {
+    std::thread::sleep(Duration::from_secs(3));
+    let Ok(Some(installed_package)) = available_store_update() else {
+        return;
+    };
+
+    let marker = app_data_dir().join("last-store-update-notice.txt");
+    if std::fs::read_to_string(&marker).ok().as_deref()
+        == Some(installed_package.as_str())
+    {
         return;
     }
-    if std::thread::Builder::new().name("winmozhi-updates".into()).spawn(move || {
-        struct Reset;
-        impl Drop for Reset {
-            fn drop(&mut self) { CHECKING.store(false, Ordering::Release); }
-        }
-        let _reset = Reset;
-        if !manual { std::thread::sleep(Duration::from_secs(3)); }
-        let current = env!("CARGO_PKG_VERSION");
-        match latest_release() {
-            Some((latest, notes)) if version(&latest) > version(current) => {
-                let marker = app_data_dir().join("last-update-notice.txt");
-                if !manual && std::fs::read_to_string(&marker).ok().as_deref() == Some(latest.as_str()) {
-                    return;
-                }
-                let _ = std::fs::write(marker, &latest);
-                let message = format!(
-                    "Winmozhi {latest} is available!\nYou are using {current}.\n\n{notes}\n\nVisit the download page to get the latest version.\nWinmozhi is free; donations help maintain the project.\n\nOpen the download page?"
-                );
-                let text = wide(&message);
-                let title = wide("Winmozhi • New update");
-                let result = unsafe {
-                    MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()),
-                        MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2)
-                };
-                if result == IDYES { super::system::open_url(DOWNLOAD_URL); }
-            }
-            Some(_) if manual => {
-                show_info(&format!("You are using Winmozhi {current}. No newer stable release was found.\n\nSee the latest release notes?"), true);
-            }
-            None if manual => {
-                show_info("Unable to check for updates. Check your internet connection or view releases in your browser.\n\nOpen releases?", true);
-            }
-            _ => {}
-        }
-    }).is_err() {
-        CHECKING.store(false, Ordering::Release);
+
+    let text = wide(
+        "A Winmozhi update is available from Microsoft Store!\n\nOpen the Store to see what's new and install the update?\n\nWinmozhi is free. Optional donations help maintain the project.",
+    );
+    let title = wide("Winmozhi • Microsoft Store update");
+    let result = unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2,
+        )
+    };
+    let _ = std::fs::write(marker, installed_package);
+    if result == IDYES {
+        open_store();
+    }
+}
+
+/// Returns the installed package identity when the Store reports pending updates.
+/// Calling from a worker permits waiting without blocking the UI or keyboard hook.
+fn available_store_update() -> windows::core::Result<Option<String>> {
+    init_mta()?;
+    // Package::Current fails on ordinary unpackaged EXE installations.
+    let package = Package::Current()?;
+    let installed_package = package.Id()?.FullName()?.to_string_lossy();
+    let context = StoreContext::GetDefault()?;
+    let updates = context.GetAppAndOptionalStorePackageUpdatesAsync()?.join()?;
+    if updates.Size()? > 0 {
+        Ok(Some(installed_package))
+    } else {
+        Ok(None)
     }
 }
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
-}
-
-fn show_info(message: &str, open_releases: bool) {
-    let text = wide(message);
-    let title = wide("Winmozhi • Updates");
-    let flags = if open_releases { MB_YESNO | MB_DEFBUTTON2 } else { MB_OK };
-    let result = unsafe { MessageBoxW(None, PCWSTR(text.as_ptr()), PCWSTR(title.as_ptr()), flags | MB_ICONINFORMATION) };
-    if open_releases && result == IDYES { super::system::open_url(RELEASES_URL); }
-}
-
-fn latest_release() -> Option<(String, String)> {
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(8))).build().into();
-    let mut response = agent.get(API_URL)
-        .header("User-Agent", concat!("Winmozhi/", env!("CARGO_PKG_VERSION")))
-        .header("Accept", "application/vnd.github+json")
-        .call().ok()?;
-    let body = response.body_mut().read_to_string().ok()?;
-    let json: serde_json::Value = serde_json::from_str(&body).ok()?;
-    if json["prerelease"].as_bool() == Some(true) || json["draft"].as_bool() == Some(true) {
-        return None;
-    }
-    let tag = json["tag_name"].as_str()?;
-    version(tag)?;
-    let body = json["body"].as_str().unwrap_or_default().trim();
-    let mut notes: String = body.chars().filter(|c| !c.is_control() || *c == '\n').take(350).collect();
-    if body.chars().count() > 350 { notes.push_str("…"); }
-    if notes.is_empty() { notes = "See the full release notes on GitHub.".into(); }
-    Some((tag.to_owned(), notes))
-}
-
-fn version(tag: &str) -> Option<(u64, u64, u64)> {
-    let mut parts = tag.trim().trim_start_matches(['v', 'V']).split('.');
-    let result = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
-    if parts.next().is_some() { return None; }
-    Some(result)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::version;
-    #[test]
-    fn versions_compare_numerically() {
-        assert!(version("v2.10.0") > version("2.9.9"));
-        assert_eq!(version("V2.0.0"), version("2.0.0"));
-        assert_eq!(version("v2.0.0-beta"), None);
-        assert_eq!(version("malformed"), None);
-        assert_eq!(version("1.2.3.4"), None);
-    }
 }
