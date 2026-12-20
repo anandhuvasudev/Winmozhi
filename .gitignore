@@ -1,3 +1,23 @@
-/target
-**/*.rs.bk
+# Rust build outputs
+/target/
+
+# Generated release files
+/dist/
+/release-output/
+/installer_output/
+/msix-packages/
+
+# Installer and Store packages
+*.exe
+*.msi
+*.msix
+*.msixbundle
+*.msixupload
+*.appx
+*.appxbundle
+
+# Build reports
+/release-build-report.json
+
+# Debug symbols
 *.pdb
