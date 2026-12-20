@@ -3,7 +3,11 @@
 param(
     [Parameter(Mandatory,ParameterSetName='Pack')][ValidateSet('win-x64','win-arm64')][string]$Architecture,
     [Parameter(Mandatory,ParameterSetName='Pack')][string]$Version,
-    [Parameter(Mandatory,ParameterSetName='Bundle')][string]$BundleDirectory
+    [Parameter(Mandatory,ParameterSetName='Bundle')][string]$BundleDirectory,
+    [Parameter(ParameterSetName='Bundle')][string]$BundleOutputPath = 'Winmozhi-Store.msixbundle',
+    [Parameter(ParameterSetName='Pack')][string]$DistributionRoot = 'dist',
+    [Parameter(ParameterSetName='Pack')][string]$ManifestPath,
+    [Parameter(ParameterSetName='Pack')][string]$AssetsPath
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -25,7 +29,7 @@ if ($PSCmdlet.ParameterSetName -eq 'Bundle') {
     if ($files.Count -ne 2 -or
         $files.Name -notcontains 'Winmozhi-Store-win-x64.msix' -or
         $files.Name -notcontains 'Winmozhi-Store-win-arm64.msix') { throw 'Expected exactly the two matching native MSIX packages' }
-    & $makeappx bundle /d $folder /p (Join-Path $PWD 'Winmozhi-Store.msixbundle')
+    & $makeappx bundle /d $folder /p $BundleOutputPath
     if ($LASTEXITCODE -ne 0) { throw 'MSIX bundle failed' }
     return
 }
@@ -37,8 +41,8 @@ if ($v.Major -gt 65535 -or $v.Minor -gt 65535 -or $v.Build -gt 65535) { throw 'S
 # Store identity matches the manifest supplied by the owner. If Partner Center shows
 # a different identity, update this validation deliberately, never silently.
 $root = Join-Path $PSScriptRoot 'store'
-$manifest = Join-Path $root 'AppxManifest.xml'
-$assets = Join-Path $root 'Assets'
+$manifest = if ($ManifestPath) { $ManifestPath } else { Join-Path $root 'AppxManifest.xml' }
+$assets = if ($AssetsPath) { $AssetsPath } else { Join-Path $root 'Assets' }
 if (-not (Test-Path $manifest -PathType Leaf) -or -not (Test-Path $assets -PathType Container)) {
     throw 'Supply release/store/AppxManifest.xml (finalized Rust full-trust manifest) and release/store/Assets before requesting Store packaging.'
 }
@@ -62,12 +66,24 @@ if ($application.Count -ne 1 -or $application[0].GetAttribute('Id') -cne 'App' -
 }
 $identity.SetAttribute('Version',$Version)
 $identity.SetAttribute('ProcessorArchitecture',($Architecture -replace '^win-',''))
-$dir = Join-Path $PWD "dist\$Architecture"
+$dir = Join-Path $DistributionRoot $Architecture
 $stage = Join-Path $dir 'store-stage'
 if (Test-Path $stage) { throw 'Store staging already exists; use fresh build output' }
 New-Item -ItemType Directory -Path $stage | Out-Null
 Copy-Item -Path "$dir\payload\*" -Destination $stage -Recurse -Force
-Copy-Item -LiteralPath $assets -Destination $stage -Recurse
+$stageAssets = Join-Path $stage 'Assets'
+New-Item -ItemType Directory -Path $stageAssets -Force | Out-Null
+Get-ChildItem -LiteralPath $assets | ForEach-Object {
+    Copy-Item -LiteralPath $_.FullName -Destination $stageAssets -Recurse -Force
+}
+foreach ($name in @('StoreLogo.png','Square150x150Logo.png','Square44x44Logo.png')) {
+    $base = Join-Path $stageAssets $name
+    $scaled = Join-Path $stageAssets ($name -replace '\.png$','.scale-100.png')
+    if (-not (Test-Path $base -PathType Leaf)) {
+        if (-not (Test-Path $scaled -PathType Leaf)) { throw "Missing Store asset $name" }
+        Copy-Item -LiteralPath $scaled -Destination $base
+    }
+}
 # This packaging step does not regenerate PRI. Use validated base assets and existing
 # architecture-matched resources from the runtime payload; do not overwrite its PRI.
 $xml.Save((Join-Path $stage 'AppxManifest.xml'))

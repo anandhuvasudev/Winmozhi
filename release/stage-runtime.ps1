@@ -2,7 +2,8 @@
 param(
     [Parameter(Mandatory)][string]$Target,
     [Parameter(Mandatory)][ValidateSet('win-x64','win-arm64')][string]$Architecture,
-    [Parameter(Mandatory)][uint16]$ExpectedMachine
+    [Parameter(Mandatory)][uint16]$ExpectedMachine,
+    [string]$DistributionRoot = "dist"
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Join-Path $PSScriptRoot '..')
@@ -13,7 +14,7 @@ $app = @($metadata.packages | Where-Object name -eq 'winmozhi-app')
 if ($app.Count -ne 1 -or $app[0].version -notmatch '^\d+\.\d+\.\d+$') { throw 'Expected a stable numeric app version' }
 $version = $app[0].version
 $profile = Join-Path $metadata.target_directory "$Target\release"
-$destination = Join-Path $PWD "dist\$Architecture"
+$destination = Join-Path $DistributionRoot $Architecture
 $payload = Join-Path $destination 'payload'
 if (Test-Path $destination) { throw "Output already exists; use a fresh build directory: $destination" }
 New-Item -ItemType Directory -Path $payload -Force | Out-Null
