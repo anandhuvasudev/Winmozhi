@@ -3,10 +3,10 @@ name: Build Winmozhi Rust Installers
 on:
   workflow_dispatch:
     inputs:
-      create_release_draft:
-        description: 'Create a draft GitHub Release after both builds pass'
+      publish_release:
+        description: 'Publish installers to GitHub Releases after both builds pass'
         type: boolean
-        default: false
+        default: true
       store_version:
         description: 'Optional Store version (e.g. 2.0.0.0); blank skips MSIX packaging'
         type: string
@@ -154,8 +154,8 @@ jobs:
           path: Winmozhi-Store.msixbundle
 
   release:
-    name: Create reviewable release draft
-    if: ${{ always() && !cancelled() && inputs.create_release_draft && needs.build.result == 'success' && (needs['store-bundle'].result == 'success' || needs['store-bundle'].result == 'skipped') }}
+    name: Publish GitHub Release
+    if: ${{ always() && !cancelled() && inputs.publish_release && needs.build.result == 'success' && (needs['store-bundle'].result == 'success' || needs['store-bundle'].result == 'skipped') }}
     needs: [build, store-bundle]
     runs-on: ubuntu-latest
     permissions:
@@ -174,7 +174,7 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
 
-      - name: Validate both architectures and make draft
+      - name: Validate both architectures and publish release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
@@ -201,5 +201,5 @@ jobs:
             exit 1
           fi
           gh release create "$tag" --target "$GITHUB_SHA" --title "Winmozhi v$version" \
-            --draft --generate-notes \
+            --latest --generate-notes \
             "$x64" "$arm64"
