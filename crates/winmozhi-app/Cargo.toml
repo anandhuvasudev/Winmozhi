@@ -28,4 +28,5 @@ windows = { workspace = true, features = [
 ] }
 
 [build-dependencies]
+embed-resource = "3"
 windows-reactor-setup = "0.101"
