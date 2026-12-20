@@ -1,59 +1,23 @@
-# ==========================================
-# Winmozhi - Open Source .gitignore
-# Optimized for .NET 10 / WinUI 3
-# ==========================================
+# Rust build outputs
+/target/
 
-# Visual Studio / IDE temporary files
-.vs/
-*.user
-*.userosscache
-*.sln.docstates
-*.suo
+# Generated release files
+/dist/
+/release-output/
+/installer_output/
+/msix-packages/
 
-# Build results and compiled binaries
-bin/
-obj/
-x64/
-x86/
-ARM/
-ARM64/
-bld/
-TestResults/
-*.cache
-
-# App Packages and Publishing
-AppPackages/
-BundleArtifacts/
-_pkginfo.txt
-*.appx
-*.appxbundle
-*.appxupload
+# Installer and Store packages
+*.exe
+*.msi
 *.msix
 *.msixbundle
 *.msixupload
-publish/
+*.appx
+*.appxbundle
 
-# NuGet Packages
-*.nupkg
-*.snupkg
-packages/
-!packages/build/
+# Build reports
+/release-build-report.json
 
-# Crash Logs
-*.log
-logs/
-crash.log
-
-# ==========================================
-# EXPLICIT INCLUSIONS
-# ==========================================
-# Ensure all branding, icons, and logos are ALWAYS tracked by Git
-!**/Assets/*
-!*.png
-!*.ico
-!*.csv
-
-# Microsoft Store & Security Files
-Package.StoreAssociation.xml
-*.pfx
-*_StoreKey.pfx
+# Debug symbols
+*.pdb

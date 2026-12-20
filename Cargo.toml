@@ -1,0 +1,39 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/winmozhi-core",
+    "crates/winmozhi-hooks",
+    "crates/winmozhi-popup",
+    "crates/winmozhi-app",
+]
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+
+[workspace.dependencies]
+winmozhi-core = { path = "crates/winmozhi-core" }
+winmozhi-hooks = { path = "crates/winmozhi-hooks" }
+winmozhi-popup = { path = "crates/winmozhi-popup" }
+
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+fst = { version = "0.4", features = ["levenshtein"] }
+redb = "4.4"
+postcard = { version = "1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = "3.6"
+crossbeam-channel = "0.5"
+arc-swap = "1.9"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "unwind"
