@@ -130,8 +130,7 @@ pub(crate) fn verified_caret_prefix(max_chars: usize) -> Option<String> {
         range.MoveEndpointByUnit(TextPatternRangeEndpoint_Start, TextUnit_Character,
             -(max_chars.min(129) as i32)).ok()?;
         let text = range.GetText(max_chars.min(129) as i32).ok()?;
-        // BSTR dereferences to UTF-16 code units; reject invalid UTF-16.
-        String::from_utf16(&text).ok()
+String::from_utf16(&text).ok()
     }
 }
 
