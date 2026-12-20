@@ -34,6 +34,9 @@ static EMBEDDED_ICON: &[u8] = include_bytes!("../../../assets/WindowIcon.ico");
 const RUN_KEY_PATH: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const STARTUP_VALUE_NAME: &str = "WinmozhiStartup";
 
+// A visually blank title, shared with the settings window lookup.
+pub const SETTINGS_WINDOW_TITLE: &str = "\u{200B}";
+
 pub const WM_APP_WAKE_SETTINGS: u32 = WM_APP + 10;
 pub const WM_APP_HOOK_TOGGLED: u32 = WM_APP + 11;
 
@@ -319,7 +322,7 @@ unsafe extern "system" fn find_settings_hwnd_proc(hwnd: HWND, lparam: LPARAM) ->
 
     let mut title = [0u16; 64];
     let title_len = unsafe { GetWindowTextW(hwnd, &mut title) };
-    if title_len > 0 && String::from_utf16_lossy(&title[..title_len as usize]) == "Winmozhi Settings"
+    if title_len > 0 && String::from_utf16_lossy(&title[..title_len as usize]) == SETTINGS_WINDOW_TITLE
     {
         search.found = hwnd;
         return BOOL(0);

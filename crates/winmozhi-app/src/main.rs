@@ -2,6 +2,7 @@
 
 mod orchestrator;
 mod system;
+mod notices;
 
 use orchestrator::AppOrchestrator;
 use std::cell::RefCell;
@@ -66,6 +67,8 @@ struct AppServices {
 #[derive(Clone)]
 enum AppMsg {
     ShowSettings,
+    CheckUpdates,
+    SupportProject,
     HookToggled(bool),
     Quit,
 }
@@ -98,6 +101,7 @@ impl Application for WinmozhiApp {
 
         // Show Settings window on launch (matching App.xaml.cs OnLaunched)
         context.show_window("settings");
+        notices::check_for_updates(false);
 
         Self {
             services: Arc::clone(services),
@@ -109,6 +113,8 @@ impl Application for WinmozhiApp {
     fn update(&mut self, message: AppMsg, context: &ApplicationContext<Self>) {
         match message {
             AppMsg::ShowSettings => context.show_window("settings"),
+            AppMsg::CheckUpdates => notices::check_for_updates(true),
+            AppMsg::SupportProject => notices::show_support(),
             AppMsg::HookToggled(val) => self.is_enabled = val,
             AppMsg::Quit => {
                 context.exit();
@@ -124,6 +130,16 @@ impl Application for WinmozhiApp {
                     label: "Open Settings".into(),
                     enabled: true,
                 },
+                MenuItem::Item {
+                    key: Key::from("updates"),
+                    label: "What’s new / Check for updates".into(),
+                    enabled: true,
+                },
+                MenuItem::Item {
+                    key: Key::from("support"),
+                    label: "Please donate to support Winmozhi".into(),
+                    enabled: true,
+                },
                 MenuItem::Separator {
                     key: Key::from("sep"),
                 },
@@ -136,6 +152,10 @@ impl Application for WinmozhiApp {
             context.callback(|key: Key| {
                 if key == Key::from("quit") {
                     AppMsg::Quit
+                } else if key == Key::from("updates") {
+                    AppMsg::CheckUpdates
+                } else if key == Key::from("support") {
+                    AppMsg::SupportProject
                 } else {
                     AppMsg::ShowSettings
                 }
@@ -188,6 +208,7 @@ enum WinMsg {
     OpenGuide,
     CloseGuide,
     OpenWebsite,
+    OpenSupport,
 }
 
 struct SettingsWindow {
@@ -393,6 +414,7 @@ impl Component for SettingsWindow {
             WinMsg::OpenGuide => self.show_guide = true,
             WinMsg::CloseGuide => self.show_guide = false,
             WinMsg::OpenWebsite => system::open_url("https://winmozhi.com"),
+            WinMsg::OpenSupport => system::open_url(notices::SUPPORT_URL),
         }
     }
 
@@ -448,7 +470,6 @@ impl Component for SettingsWindow {
             "Application",
             (
                 card_row_pad(
-                    CardPos::Top,
                     row_pad,
                     "\u{E765}",
                     "Enable Globally",
@@ -458,7 +479,6 @@ impl Component for SettingsWindow {
                         .on_toggled(context.callback(WinMsg::ToggleEnabled)),
                 ),
                 card_row_pad(
-                    CardPos::Bottom,
                     row_pad,
                     "\u{E7BA}",
                     "Start with Windows",
@@ -475,7 +495,6 @@ impl Component for SettingsWindow {
             "Engine & Output",
             (
                 card_row_pad(
-                    CardPos::Top,
                     row_pad,
                     "\u{E753}",
                     "Enable Online Engine",
@@ -485,7 +504,6 @@ impl Component for SettingsWindow {
                         .on_toggled(context.callback(WinMsg::ToggleOnline)),
                 ),
                 card_row_pad(
-                    CardPos::Middle,
                     row_pad,
                     "\u{E8D3}",
                     "FML Font Compatibility",
@@ -495,7 +513,6 @@ impl Component for SettingsWindow {
                         .on_toggled(context.callback(WinMsg::ToggleFml)),
                 ),
                 card_row_pad(
-                    CardPos::Bottom,
                     row_pad,
                     "\u{E8D3}",
                     "ML Font Compatibility",
@@ -530,7 +547,6 @@ impl Component for SettingsWindow {
             "Personalize Popup",
             (
                 card_row_pad(
-                    CardPos::Top,
                     row_pad,
                     "\u{E790}",
                     "Background Color",
@@ -542,7 +558,6 @@ impl Component for SettingsWindow {
                         .children((color_swatch(self.bg_color), bg_picker)),
                 ),
                 card_row_pad(
-                    CardPos::Middle,
                     row_pad,
                     "\u{E8D3}",
                     "Text Color",
@@ -554,7 +569,6 @@ impl Component for SettingsWindow {
                         .children((color_swatch(self.txt_color), txt_picker)),
                 ),
                 card_row_pad(
-                    CardPos::Middle,
                     slider_pad,
                     "\u{E8E9}",
                     "Text Scale",
@@ -579,7 +593,6 @@ impl Component for SettingsWindow {
                         )),
                 ),
                 card_row_pad(
-                    CardPos::Bottom,
                     slider_pad,
                     "\u{E7B3}",
                     "Panel Opacity",
@@ -660,7 +673,6 @@ impl Component for SettingsWindow {
             "Help & About",
             (
                 card_row_pad(
-                    CardPos::Top,
                     row_pad,
                     "\u{E897}",
                     "How to Use Winmozhi",
@@ -670,7 +682,6 @@ impl Component for SettingsWindow {
                         .on_click(context.message(WinMsg::OpenGuide)),
                 ),
                 card_row_pad(
-                    CardPos::Bottom,
                     row_pad,
                     "\u{E12B}",
                     "Official Website",
@@ -679,11 +690,20 @@ impl Component for SettingsWindow {
                         .content("winmozhi.com")
                         .on_click(context.message(WinMsg::OpenWebsite)),
                 ),
+                card_row_pad(
+                    row_pad,
+                    "\u{E00B}",
+                    "Support Winmozhi",
+                    "Donations help cover the ongoing cost of maintaining this project.",
+                    Button::new()
+                        .content("Donate")
+                        .on_click(context.message(WinMsg::OpenSupport)),
+                ),
             ),
         );
 
         let footer = TextBlock::new()
-            .text("v1.0.0 • Crafted for Malayalam")
+            .text(concat!("v", env!("CARGO_PKG_VERSION"), " • Crafted for Malayalam"))
             .font_size(12.0)
             .opacity(0.45)
             .margin(Thickness::new(0.0, 8.0, 0.0, 0.0))
@@ -745,15 +765,8 @@ impl Component for SettingsWindow {
             .content(guide_content);
 
         let root = scroll.content_dialog(dialog);
-        context.window_frame("Winmozhi Settings", root)
+        context.window_frame(system::SETTINGS_WINDOW_TITLE, root)
     }
-}
-
-#[derive(Clone, Copy)]
-enum CardPos {
-    Top,
-    Middle,
-    Bottom,
 }
 
 fn section_panel(title: &str, cards: impl IntoViews) -> StackPanel {
@@ -763,32 +776,19 @@ fn section_panel(title: &str, cards: impl IntoViews) -> StackPanel {
             .font_weight(FontWeight::SEMI_BOLD)
             .opacity(0.7)
             .margin(Thickness::new(2.0, 0.0, 0.0, 4.0)),
-        StackPanel::new().spacing(0.0).children(cards),
+        StackPanel::new().spacing(6.0).children(cards),
     ))
 }
 
 fn card_row_pad(
-    pos: CardPos,
     v_pad: f64,
     glyph: &str,
     title: &str,
     subtitle: &str,
     right_control: impl Into<View>,
 ) -> Border {
-    let (thickness, radius) = match pos {
-        CardPos::Top => (
-            Thickness::new(1.0, 1.0, 1.0, 1.0),
-            CornerRadius::new(8.0, 8.0, 0.0, 0.0),
-        ),
-        CardPos::Middle => (
-            Thickness::new(1.0, 0.0, 1.0, 1.0),
-            CornerRadius::new(0.0, 0.0, 0.0, 0.0),
-        ),
-        CardPos::Bottom => (
-            Thickness::new(1.0, 0.0, 1.0, 1.0),
-            CornerRadius::new(0.0, 0.0, 8.0, 8.0),
-        ),
-    };
+    let thickness = Thickness::new(1.0, 1.0, 1.0, 1.0);
+    let radius = CornerRadius::new(8.0, 8.0, 8.0, 8.0);
 
     let text_col: View = if subtitle.is_empty() {
         StackPanel::new()

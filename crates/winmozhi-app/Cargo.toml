@@ -9,6 +9,8 @@ winmozhi-core.workspace = true
 winmozhi-hooks.workspace = true
 winmozhi-popup.workspace = true
 crossbeam-channel.workspace = true
+ureq.workspace = true
+serde_json.workspace = true
 windows-reactor = "0.101"
 windows-registry = "0.101"
 

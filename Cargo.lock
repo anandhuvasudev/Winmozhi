@@ -866,6 +866,8 @@ name = "winmozhi-app"
 version = "2.0.0"
 dependencies = [
  "crossbeam-channel",
+ "serde_json",
+ "ureq",
  "windows",
  "windows-reactor",
  "windows-reactor-setup",
